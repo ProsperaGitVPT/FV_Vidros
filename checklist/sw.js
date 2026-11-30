@@ -1,6 +1,6 @@
 // Service worker: deixa o app funcionando sem internet
-const CACHE = 'fv-checklist-v1';
-const ARQUIVOS = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
+const CACHE = 'fv-checklist-v2';
+const ARQUIVOS = ['./', 'index.html', 'style.css', 'pdf.js', 'app.js', 'manifest.webmanifest',
   'img/logo-fv-vidros.png', 'img/android-chrome-192x192.png', 'img/android-chrome-512x512.png', 'img/favicon-32x32.png', 'img/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
