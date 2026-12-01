@@ -18,5 +18,13 @@
    };
 
    Deixe null enquanto o projeto Firebase não estiver criado.
+   (Atualmente: projeto de TESTE "fvvidros". Troque pelo do cliente antes de usar na loja.)
    ========================================================= */
-window.FV_FIREBASE = null;
+window.FV_FIREBASE = {
+  apiKey: "AIzaSyDcRjTjadC6MRPPoFlVBU7ZMDCA1nWFSK8",
+  authDomain: "fvvidros.firebaseapp.com",
+  projectId: "fvvidros",
+  storageBucket: "fvvidros.firebasestorage.app",
+  messagingSenderId: "187414970785",
+  appId: "1:187414970785:web:b3bfc7497351771a3c0be0"
+};
