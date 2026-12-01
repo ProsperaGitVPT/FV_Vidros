@@ -353,6 +353,29 @@
       <button class="btn btn--primario" id="cfgSalvar">Salvar configurações</button>
 
       <div class="card mt">
+        <h2 class="card__titulo">Link curto no WhatsApp (Firebase)</h2>
+        <p id="fbStatus" class="dica"></p>
+        <details class="fb-passos">
+          <summary>Como conectar a conta Firebase da loja (gratuito)</summary>
+          <ol>
+            <li>Entre em <b>console.firebase.google.com</b> com a conta Google <b>da loja</b> e toque em <b>Criar projeto</b> (o Google Analytics pode ficar desligado).</li>
+            <li>Na página do projeto, toque no ícone <b>&lt;/&gt; (Web)</b>, dê um nome (ex.: FV Vistoria) e toque em <b>Registrar app</b>. Aparece um trecho com <code>firebaseConfig</code>.</li>
+            <li>No menu, abra <b>Firestore Database</b> → <b>Criar banco de dados</b> → escolha o local <b>southamerica-east1 (São Paulo)</b> → <b>modo de produção</b>.</li>
+            <li>Na aba <b>Regras</b> do Firestore, apague o texto, cole as regras abaixo e toque em <b>Publicar</b>.
+              <pre class="fb-regras" id="fbRegras"></pre>
+              <button type="button" class="btn btn--leve btn--pq" id="fbCopiarRegras">Copiar regras</button></li>
+            <li>Copie o trecho <code>firebaseConfig</code> do passo 2, cole no campo abaixo e toque em <b>Salvar e testar</b>.</li>
+            <li>(Opcional) Para apagar envios antigos sozinho: Firestore → <b>TTL</b> → criar política no campo <b>expira</b> para as coleções <b>envios</b> e <b>assinaturas</b>.</li>
+          </ol>
+        </details>
+        <label class="campo mt"><span>Configuração do Firebase (firebaseConfig)</span><textarea id="fbConfig" rows="5" placeholder="const firebaseConfig = { apiKey: &quot;...&quot;, projectId: &quot;...&quot;, ... }" spellcheck="false"></textarea></label>
+        <div class="acoes mt">
+          <button class="btn btn--primario" id="fbSalvar">Salvar e testar</button>
+          <button class="btn btn--perigo" id="fbRemover">Desconectar</button>
+        </div>
+      </div>
+
+      <div class="card mt">
         <h2 class="card__titulo">Senha do aplicativo</h2>
         <p class="dica" id="pinStatus"></p>
         <div class="grade">
@@ -387,6 +410,7 @@
 
   <script src="pdf.js"></script>
   <script src="avarias.js"></script>
+  <script src="linkcurto.js"></script>
   <script src="fipe.js"></script>
   <script src="app.js"></script>
 </body>

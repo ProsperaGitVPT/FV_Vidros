@@ -525,3 +525,13 @@ body { -webkit-font-smoothing: antialiased; transition: background-color .2s, co
 .lista { grid-template-columns: minmax(0, 1fr); }
 .item { min-width: 0; }
 :root[data-tema="escuro"] input[type="date"]::-webkit-calendar-picker-indicator, :root[data-tema="escuro"] input[type="time"]::-webkit-calendar-picker-indicator { filter: invert(.85); }
+
+/* passo a passo do Firebase */
+.fb-passos { margin: .6rem 0; }
+.fb-passos summary { cursor: pointer; color: var(--teal); font-weight: 700; }
+.fb-passos ol { padding-left: 1.2rem; display: grid; gap: .55rem; margin-top: .6rem; font-size: .92rem; }
+.fb-passos code { background: var(--cor-fundo-2); padding: 0 .3rem; border-radius: 4px; }
+.fb-regras { margin: .5rem 0; padding: .7rem; border-radius: 9px; background: var(--card-2); border: 1px solid var(--borda); font-size: .74rem; line-height: 1.4; overflow-x: auto; white-space: pre; }
+#fbConfig { font-family: ui-monospace, Consolas, monospace; font-size: 14px; }
+.fb-passos ol { grid-template-columns: minmax(0, 1fr); }
+.fb-regras { max-width: 100%; }

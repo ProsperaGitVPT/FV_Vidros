@@ -181,8 +181,10 @@ let limparTela = null;
 async function rota() {
   if (limparTela) { limparTela(); limparTela = null; }
   if (location.hash.startsWith('#c=')) return telaCliente(location.hash.slice(3));
+  if (location.hash.startsWith('#v=')) return telaCliente(location.hash.slice(3), true);
   if (localStorage.getItem('fv-pin') && !sessionStorage.getItem('fv-pin-ok')) return telaBloqueio();
   if (location.hash.startsWith('#r=')) return receberRetorno(location.hash.slice(3));
+  if (location.hash.startsWith('#s=')) return receberRetorno(location.hash.slice(3), true);
   document.body.classList.remove('modo-cliente');
   const [, tela, id] = location.hash.split('/');
   const voltar = $('#btnVoltar');
@@ -707,13 +709,13 @@ async function telaVer(id) {
   $('#vAlerta').hidden = !alerta; $('#vAlerta').textContent = alerta;
   $('#vEnviar').addEventListener('click', () => abrirEnvio(r));
   $('#colarOk').addEventListener('click', () => {
-    const m = $('#colarLink').value.match(/#r=([A-Za-z0-9_-]+)/);
+    const m = $('#colarLink').value.match(/#([rs])=([A-Za-z0-9_~%-]+)/);
     if (!m) return toast('Cole o link completo que o cliente enviou.', true);
-    receberRetorno(m[1]);
+    receberRetorno(m[2], m[1] === 's');
   });
 
   // PDF
-  const pdfAtual = async () => gerarPDF(r, { link: !assinado && r.envio ? await linkCliente(r) : null });
+  const pdfAtual = async () => gerarPDF(r, { link: !assinado && r.envio ? (r.envio.link || await linkCliente(r)) : null });
   $('#vVerPdf').addEventListener('click', async () => {
     const w = window.open('', '_blank');
     if (w) w.document.write('<p style="font-family:sans-serif;padding:2rem">Gerando o laudo em PDF…</p>');
@@ -912,6 +914,30 @@ function telaConfig() {
     const linhas = [cols.map(c => cel(c[0])).join(';'), ...todos.map(r => cols.map(([, p]) => cel(typeof p === 'function' ? p(r) : getP(r, p))).join(';'))];
     baixar(`checklists-fv-${hojeISO()}.csv`, '﻿' + linhas.join('\r\n'), 'text/csv;charset=utf-8');
   });
+  // link curto (Firebase da loja)
+  const fbAtual = fbConfig();
+  const fbStatus = (txt, ok) => { $('#fbStatus').textContent = txt; $('#fbStatus').className = ok ? 'aceite-ok' : 'dica'; };
+  fbStatus(fbAtual ? `Conectado ao projeto Firebase “${fbAtual.projectId}”. Os links enviados ficam curtos.` : 'Sem Firebase: o link enviado no WhatsApp fica longo (aparece “Ler mais”).', !!fbAtual);
+  $('#fbRemover').hidden = !fbAtual;
+  $('#fbRegras').textContent = REGRAS_FIREBASE;
+  $('#fbCopiarRegras').addEventListener('click', async () => { try { await navigator.clipboard.writeText(REGRAS_FIREBASE); toast('Regras copiadas'); } catch { prompt('Copie as regras:', REGRAS_FIREBASE); } });
+  $('#fbSalvar').addEventListener('click', async () => {
+    const fb = lerConfigFirebase($('#fbConfig').value);
+    if (!fb) return toast('Não encontrei "projectId" e "apiKey" no texto colado.', true);
+    fbStatus('Testando a conexão com o Firebase…');
+    try {
+      await testarFirebase(fb);
+      salvarCfg({ ...cfg(), firebase: fb });
+      toast('Firebase conectado!'); telaConfig();
+    } catch (e) {
+      console.error(e);
+      fbStatus(e.status === 403 ? 'O Firebase recusou a gravação: confira se as regras (passo 4) foram publicadas.' : e.status === 404 ? 'Projeto ou banco não encontrado: confira o passo 3 (criar o Firestore).' : 'Não foi possível conectar: ' + e.message, false);
+    }
+  });
+  $('#fbRemover').addEventListener('click', () => {
+    if (!confirm('Desconectar o Firebase? Os próximos links voltam a ser longos. Links já enviados continuam funcionando enquanto o projeto existir.')) return;
+    const c2 = cfg(); delete c2.firebase; salvarCfg(c2); toast('Firebase desconectado'); telaConfig();
+  });
   const pinAtual = localStorage.getItem('fv-pin');
   $('#pinStatus').textContent = pinAtual ? 'Senha ativada: o aplicativo pede a senha ao ser aberto.' : 'Sem senha: qualquer pessoa com o aparelho consegue abrir as vistorias.';
   $('#pinRemover').hidden = !pinAtual;
@@ -984,7 +1010,16 @@ function paraCliente(r) {
   resto.avarias = (r.avarias || []).map(a => ({ ...a, fotos: (a.fotos || []).map(f => ({ id: f.id, desc: f.desc })) })); // fotos vão só no PDF
   return { ...resto, _termo: termoDe(r), _emp: { nome: EMPRESA.nome, cnpj: EMPRESA.cnpj, whatsapp: cfg().whatsapp }, _h: hashReg(r), _env: Date.now(), _nfotos: totalFotos(r) };
 }
-async function linkCliente(r) { return `${urlApp()}#c=${await compactar(paraCliente(r))}`; }
+async function linkCliente(r) {
+  const p = paraCliente(r), fb = fbConfig();
+  if (fb && navigator.onLine !== false) {
+    try {
+      const id = await fbCriar(fb, 'envios', await compactar(await comFotosParaCliente(r, JSON.parse(JSON.stringify(p)))), 'envio');
+      return `${urlApp()}#v=${codCurto(fb, id)}`;
+    } catch (e) { console.warn('Link curto indisponível', e); toast('Não foi possível criar o link curto (Firebase). Vai o link completo.', true); }
+  }
+  return `${urlApp()}#c=${await compactar(p)}`;
+}
 
 function urlWhats(numero, texto) {
   let d = soDig(numero);
@@ -1019,10 +1054,11 @@ async function abrirEnvio(r) {
   try {
     r.termoTexto = termoAtual();
     r.envio = { em: Date.now(), h: hashReg(r) };
+    const link = await linkCliente(r);
+    r.envio.link = link;
     if (r.status !== 'finalizado') r.status = 'enviado';
     r.atualizadoEm = Date.now();
     await DB.salvar(r);
-    const link = await linkCliente(r);
     const pdf = await gerarPDF(r, { link });
     const msg = msgAssinar(r, link), nf = totalFotos(r);
     janela(topo + `<p class="dica">Para <b>${esc(r.cliente?.nome || 'o cliente')}</b> · ${esc(r.cliente?.tel || '')}</p>
@@ -1031,6 +1067,7 @@ async function abrirEnvio(r) {
       <div class="passo-envio"><b>2</b><div><strong>Mande o PDF${nf ? ' com as fotos' : ''}</strong><small>${nf} foto${nf === 1 ? '' : 's'} · ${Math.round(pdf.size / 1024)} KB. Escolha o WhatsApp e a conversa do cliente.</small>
         <button type="button" class="btn btn--leve" id="envPdf">Enviar PDF</button></div></div>
       <button type="button" class="link" id="envCopiar">Copiar link de assinatura</button>
+      <p class="dica">${link.includes('#v=') ? '✓ Link curto (Firebase): abre sem precisar de “Ler mais”.' : 'Link completo (Firebase não configurado em Configurações): no WhatsApp pode aparecer “Ler mais”.'}</p>
       <p class="dica">Quando o cliente assinar, a confirmação chega no WhatsApp da loja: ${esc(c.whatsapp || 'não cadastrado')}. Toque no link que chegar para registrar a assinatura aqui.</p>`);
     $('#envPdf').onclick = () => compartilharPdf(pdf, nomePdf(r), `Check-list Cód. ${r.codigo} — confira e assine: ${link}`);
     $('#envCopiar').onclick = async () => { try { await navigator.clipboard.writeText(link); toast('Link copiado'); } catch { prompt('Copie o link:', link); } };
@@ -1042,11 +1079,15 @@ async function abrirEnvio(r) {
 }
 
 /* ---------- tela do cliente (abre pelo link do WhatsApp) ---------- */
-async function telaCliente(codigo) {
+async function telaCliente(codigo, curto = false) {
   document.body.classList.add('modo-cliente');
   $('#btnVoltar').hidden = true;
-  let p;
-  try { p = await descompactar(codigo); }
+  let p, fbLink = null;
+  if (curto) app.innerHTML = '<section class="tela"><div class="card"><p class="dica">Carregando o check-list…</p></div></section>';
+  try {
+    if (curto) { const l = await lerDoLinkCurto(codigo, 'envios'); p = l.dados; fbLink = l.c; }
+    else p = await descompactar(codigo);
+  }
   catch { app.innerHTML = '<section class="tela"><div class="card"><h2 class="card__titulo">Link incompleto</h2><p class="dica">Não foi possível abrir este check-list. Peça para a loja enviar o link de novo.</p></div></section>'; return; }
   const r = normalizar({ ...p, assinaturaCliente: '', assinaturaLoja: '' });
   $('#tituloTela').textContent = `Check-list Cód. ${r.codigo}`;
@@ -1064,8 +1105,8 @@ async function telaCliente(codigo) {
       ${r.valor ? `<div class="cli-valor"><span>Valor do serviço</span><b>R$ ${esc(r.valor)}</b></div>` : ''}
     </div>
     <div class="folha-wrap"><div id="folha">${folhaHtml(r)}</div></div>
-    <div class="card mt"><h2 class="card__titulo">Avarias registradas</h2>${avariasHtml(r, false)}</div>
-    ${p._nfotos ? `<p class="dica" style="text-align:center;margin-top:.7rem">📎 ${p._nfotos} foto${p._nfotos > 1 ? 's' : ''} do veículo ${p._nfotos > 1 ? 'estão' : 'está'} no PDF que a loja enviou no WhatsApp.</p>` : ''}
+    <div class="card mt"><h2 class="card__titulo">Avarias registradas</h2>${avariasHtml(r, true)}</div>
+    ${p._nfotos && !(p.avarias || []).some(a => (a.fotos || []).some(f => f.src)) ? `<p class="dica" style="text-align:center;margin-top:.7rem">📎 ${p._nfotos} foto${p._nfotos > 1 ? 's' : ''} do veículo ${p._nfotos > 1 ? 'estão' : 'está'} no PDF que a loja enviou no WhatsApp.</p>` : ''}
     <div class="card mt" id="aceite">
       <h2 class="card__titulo">Termo de condição</h2>
       <div class="termo">${esc(termoDe(r))}</div>
@@ -1100,7 +1141,12 @@ async function telaCliente(codigo) {
     if (!pad.temDesenho() || !pad.tracos().length) { erro.textContent = 'Faça sua assinatura no quadro.'; return; }
     const em = Date.now();
     const a = { nome: nomeC, doc, em, t: pad.tracos(), p: pad.prop() };
-    const linkRet = `${urlApp()}#r=${await compactar({ p, a })}`;
+    let linkRet = '';
+    if (fbLink) { // assinatura também vai pelo Firebase: link curto para a loja
+      try { linkRet = `${urlApp()}#s=${codCurto(fbLink.fb, await fbCriar(fbLink.fb, 'assinaturas', await compactar({ p: semFotos(p), a }), 'assinatura'))}`; }
+      catch (e) { console.warn('Link curto de retorno indisponível', e); }
+    }
+    if (!linkRet) linkRet = `${urlApp()}#r=${await compactar({ p: semFotos(p), a })}`;
     const texto = `✅ *Check-list aceito* — Cód. ${r.codigo}\n\nEu, *${nomeC}*${doc ? ' (CPF ' + doc + ')' : ''}, conferi as avarias, os pertences${r.valor ? ` e o valor de *R$ ${r.valor}*` : ''} do veículo ${veiculoTxt(r)} placa *${r.veiculo?.placa || '—'}* e concordo com o termo de condição.\n🕒 Assinado em ${dataHora(em)}\n\n🔐 Loja, toque para registrar a assinatura no check-list:\n${linkRet}`;
     const ok = { nome: nomeC, doc, em, png: pad.valor(), wa: urlWhats(p._emp?.whatsapp, texto) };
     localStorage.setItem('fv-cli-' + r.id, JSON.stringify(ok));
@@ -1140,10 +1186,10 @@ function tracosParaPNG(tracos, prop = 0.3) {
   });
   return cv.toDataURL('image/png');
 }
-async function receberRetorno(codigo) {
+async function receberRetorno(codigo, curto = false) {
   history.replaceState(null, '', location.pathname);
   let d;
-  try { d = await descompactar(codigo); } catch { d = null; }
+  try { d = curto ? (await lerDoLinkCurto(codigo, 'assinaturas')).dados : await descompactar(codigo); } catch (e) { console.warn(e); d = null; }
   if (!d?.p?.id || !d.a) { toast('Link de confirmação inválido ou incompleto.', true); location.replace('#/'); return; }
   let r = await DB.pegar(d.p.id);
   const novo = !r;
