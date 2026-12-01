@@ -1503,6 +1503,19 @@ async function gerarPDF(r, o = {}) {
   return d.gerar();
 }
 
+/* ---------- tema claro / escuro (a escolha fica guardada no aparelho) ---------- */
+function aplicarTema(t) {
+  document.documentElement.dataset.tema = t;
+  $('meta[name="theme-color"]')?.setAttribute('content', t === 'escuro' ? '#07090c' : '#00101a');
+  $('#btnTema')?.setAttribute('aria-label', t === 'escuro' ? 'Mudar para o tema claro' : 'Mudar para o tema escuro');
+}
+aplicarTema(document.documentElement.dataset.tema || 'claro');
+$('#btnTema').addEventListener('click', () => {
+  const t = document.documentElement.dataset.tema === 'escuro' ? 'claro' : 'escuro';
+  try { localStorage.setItem('fv-tema', t); } catch { /* sem armazenamento: vale só nesta sessão */ }
+  aplicarTema(t);
+});
+
 /* ---------- senha do aplicativo ---------- */
 async function hashPin(pin) {
   const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fv-vistoria:' + pin));

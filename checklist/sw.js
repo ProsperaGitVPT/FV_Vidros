@@ -1,5 +1,5 @@
 // Service worker: deixa o app funcionando sem internet
-const CACHE = 'fv-checklist-v4';
+const CACHE = 'fv-checklist-v5';
 const ARQUIVOS = ['./', 'index.html', 'style.css', 'pdf.js', 'avarias.js', 'fipe.js', 'app.js', 'manifest.webmanifest',
   'img/logo-fv-redondo.png', 'img/maskable-512x512.png', 'img/android-chrome-192x192.png', 'img/android-chrome-512x512.png', 'img/favicon-32x32.png', 'img/apple-touch-icon.png'];
 
