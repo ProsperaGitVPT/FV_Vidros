@@ -19,10 +19,29 @@ Funciona no celular, tablet e computador, **sem internet** depois de aberto a pr
 
 Cliente na loja? Escolha **Aqui na loja** e ele assina no próprio aparelho, como antes.
 
+## Vistoria em 7 etapas
+1. **Veículo e cliente** — placa (ou "continuar sem placa"); se o carro já passou por vistoria, o app oferece preencher os dados.
+   Fabricante → Modelo → Ano pela Tabela FIPE (precisa de internet; sem internet, preencha manualmente).
+2. **Mapa de avarias** — toque na parte do carro (para-brisa, portas, faróis, rodas…). Cada avaria tem tipo, descrição e fotos
+   (câmera ou galeria, com descrição em cada foto). Dá para editar ou excluir antes de finalizar. Sem avarias? Marque a confirmação.
+3. **Checklist de conservação** — os itens do papel em grupos; pneus em Bom / Regular / Danificado / Não se aplica.
+4. **Problemas e observações** · 5. **Serviço** · 6. **Venda, garantia e equipe** (vistoriador obrigatório)
+7. **Termo e assinaturas** — assinatura do vistoriador e do cliente (na loja ou pelo WhatsApp).
+
+O app só deixa avançar quando a etapa está completa. O botão de disquete salva o rascunho.
+
+## Laudo finalizado
+- Não pode ser alterado sem registro: use **Corrigir laudo**, escreva o motivo, e a correção fica no histórico
+  (data, motivo e o que mudou) e aparece no PDF.
+- Excluir um laudo finalizado pede confirmação digitando EXCLUIR.
+- O PDF tem a página 1 igual ao papel e as páginas do laudo: identificação, conservação, avarias com fotos,
+  observações, correções e as duas assinaturas.
+
 ## Configurações (engrenagem)
 - **WhatsApp da loja**: para onde o cliente devolve a confirmação assinada. Confira o número.
 - **Endereço do app**: o link que o cliente recebe (em branco usa https://prosperagitvpt.github.io/FV_Vidros/checklist/).
 - **Termo de condição**: o texto que o cliente aceita (pode editar).
+- **Senha do aplicativo**: senha de 4 a 8 números pedida ao abrir o app (o link do cliente não pede senha).
 - Numeração (próximo código e nº da venda), equipe, contas PIX, backup (.json) e planilha (.csv).
 
 ## Privacidade

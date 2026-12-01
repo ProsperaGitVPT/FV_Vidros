@@ -1,6 +1,6 @@
 // Service worker: deixa o app funcionando sem internet
-const CACHE = 'fv-checklist-v3';
-const ARQUIVOS = ['./', 'index.html', 'style.css', 'pdf.js', 'app.js', 'manifest.webmanifest',
+const CACHE = 'fv-checklist-v4';
+const ARQUIVOS = ['./', 'index.html', 'style.css', 'pdf.js', 'avarias.js', 'fipe.js', 'app.js', 'manifest.webmanifest',
   'img/logo-fv-redondo.png', 'img/maskable-512x512.png', 'img/android-chrome-192x192.png', 'img/android-chrome-512x512.png', 'img/favicon-32x32.png', 'img/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
@@ -13,7 +13,7 @@ self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.hostname.includes('viacep')) return; // busca de CEP sempre online
+  if (url.hostname.includes('viacep') || url.hostname.includes('parallelum')) return; // CEP e Tabela FIPE sempre online
   // arquivos do app: rede primeiro (pega atualizações), cache se estiver offline
   e.respondWith(
     fetch(req).then(res => {

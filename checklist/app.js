@@ -81,6 +81,20 @@ function ladoSvg() {
 }
 
 /* ---------------- Banco de dados (IndexedDB) ---------------- */
+/* adapta registros antigos ao formato atual, sem perder nada:
+   marcas soltas viram avarias; fotos soltas viram "Fotos gerais"; pneu "ruim" vira "danificado" */
+function normalizar(r) {
+  if (!r || typeof r !== 'object') return r;
+  r.avaria = r.avaria || {};
+  if (!Array.isArray(r.avarias)) {
+    r.avarias = (r.avaria.marcas || []).map(m => ({ id: uid(), v: m.v, reg: '', x: m.x, y: m.y, t: m.t, desc: '', fotos: [] }));
+    const fts = (r.fotos || []).filter(Boolean);
+    if (fts.length) r.avarias.push({ id: uid(), v: '', reg: 'geral', t: '', desc: 'Fotos do veículo (registradas antes da atualização)', fotos: fts.map(src => ({ id: uid(), src, desc: '' })) });
+  }
+  delete r.avaria.marcas; delete r.fotos;
+  if (r.pneus) Object.keys(r.pneus).forEach(k => { if (r.pneus[k] === 'ruim') r.pneus[k] = 'danificado'; });
+  return r;
+}
 const DB = {
   db: null,
   abrir() {
@@ -102,8 +116,8 @@ const DB = {
       t.onerror = () => erro(t.error);
     });
   },
-  todos() { return this.tx('readonly', s => s.getAll()); },
-  pegar(id) { return this.tx('readonly', s => s.get(id)); },
+  todos() { return this.tx('readonly', s => s.getAll()).then(l => (l || []).map(normalizar)); },
+  pegar(id) { return this.tx('readonly', s => s.get(id)).then(normalizar); },
   salvar(o) { return this.tx('readwrite', s => s.put(o)); },
   excluir(id) { return this.tx('readwrite', s => s.delete(id)); },
 };
@@ -167,6 +181,7 @@ let limparTela = null;
 async function rota() {
   if (limparTela) { limparTela(); limparTela = null; }
   if (location.hash.startsWith('#c=')) return telaCliente(location.hash.slice(3));
+  if (localStorage.getItem('fv-pin') && !sessionStorage.getItem('fv-pin-ok')) return telaBloqueio();
   if (location.hash.startsWith('#r=')) return receberRetorno(location.hash.slice(3));
   document.body.classList.remove('modo-cliente');
   const [, tela, id] = location.hash.split('/');
@@ -211,9 +226,11 @@ async function telaLista() {
   let filtro = 'todos';
   const desenhar = () => {
     const q = $('#busca').value.trim().toLowerCase();
-    const qd = soDig(q);
+    const qd = soDig(q), dia = $('#fData').value;
+    $('#fDataLimpar').hidden = !dia;
     const lista = todos.filter(c => {
       if (filtro !== 'todos' && (c.status || 'aberto') !== filtro) return false;
+      if (dia && c.data !== dia) return false;
       if (!q) return true;
       const txt = [c.codigo, c.cliente?.nome, c.veiculo?.placa, c.veiculo?.modelo, c.veiculo?.montadora, c.numVenda].join(' ').toLowerCase();
       return txt.includes(q) || txt.replace(/-/g, '').includes(q.replace(/-/g, '')) || (qd.length >= 4 && soDig(c.cliente?.tel + c.cliente?.doc).includes(qd));
@@ -223,15 +240,18 @@ async function telaLista() {
     $('#lista').innerHTML = lista.map(c => {
       const st = c.status || 'aberto', fin = st === 'finalizado';
       return `<li><a class="item ${fin ? '' : 'item--aberto'}" href="#/${st === 'aberto' ? 'editar' : 'ver'}/${c.id}">
-        <span class="item__placa">${esc(c.veiculo?.placa || '———')}</span>
+        <span class="item__placa">${esc(c.veiculo?.placa || (c.veiculo?.semPlaca ? 'SEM PLACA' : '———'))}</span>
         <span class="item__info"><b>${esc(c.cliente?.nome || 'Sem nome')}</b>
           <small>${esc([c.veiculo?.montadora, c.veiculo?.modelo, c.veiculo?.ano].filter(Boolean).join(' · '))}</small>
+          <small>Nº ${esc(c.codigo)} · ${dataBR(c.data)} · ${avariasReais(c).length} avaria(s) · ${totalFotos(c)} foto(s)${c.revisoes?.length ? ` · revisão ${c.revisoes.length}` : ''}</small>
           <span class="badge ${fin ? 'badge--ok' : st === 'enviado' ? 'badge--env' : ''}">${STATUS_TXT[st]}${c.assinado ? ' · assinado' : ''}</span></span>
         <span class="item__lado">Cód. ${esc(c.codigo)}<br>${dataBR(c.data)}<b>${c.valor ? 'R$ ' + esc(c.valor) : ''}</b></span>
       </a></li>`;
     }).join('');
   };
   $('#busca').addEventListener('input', desenhar);
+  $('#fData').addEventListener('change', desenhar);
+  $('#fDataLimpar').addEventListener('click', () => { $('#fData').value = ''; desenhar(); });
   $('#filtros').addEventListener('click', e => {
     const b = e.target.closest('.chip'); if (!b) return;
     $$('.chip', $('#filtros')).forEach(x => x.classList.toggle('ativo', x === b));
@@ -241,8 +261,20 @@ async function telaLista() {
 }
 
 /* =========================================================
-   TELA: FORMULÁRIO
+   TELA: FORMULÁRIO (em etapas)
    ========================================================= */
+const GRUPOS_ITENS = [
+  ['Acessórios e documentos', ['antena', 'documentos', 'calotas', 'manual', 'tapetes', 'radio']],
+  ['Equipamentos de segurança', ['chaveRoda', 'macaco', 'extintor', 'triangulo']],
+];
+const PNEU_OPC = [['bom', 'Bom'], ['regular', 'Regular'], ['danificado', 'Danificado'], ['na', 'Não se aplica']];
+const ROTULOS_CAMPOS = { codigo: 'Código', data: 'Data', cliente: 'Dados do cliente', veiculo: 'Veículo', avaria: 'Condições de entrada', avarias: 'Avarias e fotos',
+  itens: 'Itens', extras: 'Outros itens', pneus: 'Pneus', combustivel: 'Combustível', obs: 'Observações', pertences: 'Pertences', luzPainel: 'Luz no painel',
+  sensorChuva: 'Sensor de chuva', kmEntrada: 'KM entrada', kmSaida: 'KM saída', servicos: 'Serviços', servicosObs: 'Obs. do serviço', vendedor: 'Vendedor',
+  numVenda: 'Nº da venda', valor: 'Valor', peca: 'Peça instalada', pagamento: 'Pagamento', garantia: 'Garantia', retorno: 'Retorno de garantia',
+  vistoriador: 'Vistoriador', tecnico: 'Técnico', horaEntrada: 'Horário de entrada', horaSaida: 'Horário de saída', assinaturaLoja: 'Assinatura do vistoriador', assinaturaCliente: 'Assinatura do cliente' };
+const placaNorm = p => String(p || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
 async function telaForm(id, baseId) {
   let reg;
   const c = cfg();
@@ -250,71 +282,202 @@ async function telaForm(id, baseId) {
     reg = await DB.pegar(id);
     if (!reg) { toast('Check-list não encontrado', true); location.hash = '#/'; return; }
   } else {
-    reg = { id: uid(), novo: true, codigo: String(c.proxCodigo), data: hojeISO(), numVenda: String(c.proxVenda), horaEntrada: horaAgora(), avaria: { marcas: [] }, fotos: [], modoAceite: 'whats' };
+    reg = normalizar({ id: uid(), novo: true, codigo: String(c.proxCodigo), data: hojeISO(), numVenda: String(c.proxVenda), horaEntrada: horaAgora(), avaria: {}, avarias: [], modoAceite: 'whats' });
     if (baseId) { // novo check-list aproveitando cliente/veículo
       const b = await DB.pegar(baseId);
       if (b) { reg.cliente = { ...b.cliente }; reg.veiculo = { ...b.veiculo }; }
     }
   }
-  montar('#tpl-form', id ? `Editar · Cód. ${reg.codigo}` : 'Novo check-list');
+  // laudo finalizado: só abre para correção (com motivo registrado)
+  const correcao = reg.status === 'finalizado' ? (window._corrigir?.id === reg.id ? window._corrigir : null) : null;
+  if (reg.status === 'finalizado' && !correcao) { toast('Laudo finalizado. Use "Corrigir laudo" para alterar.', true); location.replace('#/ver/' + reg.id); return; }
+  window._corrigir = null;
+  const original = JSON.stringify(reg);
+
+  montar('#tpl-form', correcao ? `Corrigir · Cód. ${reg.codigo}` : id ? `Editar · Cód. ${reg.codigo}` : 'Nova vistoria');
   const form = $('#form');
   window._sujo = false;
+  if (correcao) { $('#avisoCorrecao').hidden = false; $('#avisoCorrecao').textContent = `Correção do laudo finalizado. Motivo: ${correcao.motivo}. A alteração fica registrada no histórico do laudo.`; }
 
-  /* --- gerar partes dinâmicas --- */
-  $('#itens').innerHTML = ITENS.map(([k, n]) => itemHtml(`itens.${k}`, `<span>${n}</span>`)).join('') +
-    Array.from({ length: N_EXTRAS }, (_, i) => itemHtml(`extras.${i}.estado`, `<input data-k="extras.${i}.nome" placeholder="Outro item...">`)).join('');
-  $('#pneus').innerHTML = PNEUS.map(([k, n]) => `<div class="pn"><b>${k} <small>· ${n}</small></b><div class="seg">
-    ${['bom', 'regular', 'ruim'].map(v => `<label><input type="radio" name="pneus.${k}" value="${v}" data-k="pneus.${k}"><span>${v[0].toUpperCase() + v.slice(1)}</span></label>`).join('')}</div></div>`).join('');
+  /* --- partes dinâmicas --- */
+  const itemNome = Object.fromEntries(ITENS);
+  $('#gruposItens').innerHTML = GRUPOS_ITENS.map(([g, ks]) => `<div class="grupo"><h3 class="grupo__tit">${g} <span class="contador" data-cont="${g}"></span></h3><div class="itens">
+      ${ks.map(k => itemHtml(`itens.${k}`, `<span>${itemNome[k]}</span>`)).join('')}</div></div>`).join('') +
+    `<div class="grupo"><h3 class="grupo__tit">Outros itens <small>(opcional)</small></h3><div class="itens">
+      ${Array.from({ length: N_EXTRAS }, (_, i) => itemHtml(`extras.${i}.estado`, `<input data-k="extras.${i}.nome" placeholder="Outro item...">`)).join('')}</div></div>`;
+  $('#pneus').innerHTML = PNEUS.map(([k, n]) => `<div class="pn" data-pneu="${k}"><b>${k} <small>· ${n}</small></b><div class="seg seg--wrap">
+    ${PNEU_OPC.map(([v, t]) => `<label><input type="radio" name="pneus.${k}" value="${v}" data-k="pneus.${k}"><span>${t}</span></label>`).join('')}</div></div>`).join('');
   $('#comb').innerHTML = COMBUSTIVEL.map(([v, p]) => `<label><input type="radio" name="combustivel" value="${v}" data-k="combustivel"><span><i style="--n:${p}"></i>${v}</span></label>`).join('');
   $('#servicos').innerHTML = SERVICOS.map(s => `<label class="sv"><input type="checkbox" value="${s}" data-k="servicos" data-multi><span>${s}</span></label>`).join('');
-  $('#carros').innerHTML = Object.entries(VISTAS).map(([k, v]) =>
-    `<div class="carro ${v.largo ? 'carro--largo' : ''}"><svg viewBox="${v.vb}" data-vista="${k}">${v.svg}<g class="marcas"></g></svg><small>${v.nome}</small></div>`).join('');
 
   $('#dlMontadoras').innerHTML = MONTADORAS.map(m => `<option value="${m}">`).join('');
   $('#dlVendedores').innerHTML = c.vendedores.map(m => `<option value="${esc(m)}">`).join('');
   $('#dlTecnicos').innerHTML = c.tecnicos.map(m => `<option value="${esc(m)}">`).join('');
   const pixInput = $('[data-k="pagamento.pixConta"]');
   if (c.pix.length) { pixInput.setAttribute('list', 'dlPix'); form.insertAdjacentHTML('beforeend', `<datalist id="dlPix">${c.pix.map(p => `<option value="${esc(p)}">`).join('')}</datalist>`); }
-  // clientes anteriores para autocompletar
-  const anteriores = await DB.todos();
+  const anteriores = (await DB.todos()).filter(r => r.id !== reg.id).sort((a, b) => (b.criadoEm || 0) - (a.criadoEm || 0));
   const clientes = new Map();
-  anteriores.forEach(r => { if (r.cliente?.nome) clientes.set(r.cliente.nome, r); });
+  anteriores.forEach(r => { if (r.cliente?.nome && !clientes.has(r.cliente.nome)) clientes.set(r.cliente.nome, r); });
   $('#dlClientes').innerHTML = [...clientes.keys()].map(n => `<option value="${esc(n)}">`).join('');
 
   /* --- preencher valores --- */
   if (!reg.modoAceite) reg.modoAceite = reg.assinaturaCliente ? 'loja' : 'whats';
   $('#termoTxt').textContent = termoDe(reg);
   preencher(form, reg);
-  let marcas = [...(reg.avaria?.marcas || [])];
-  let fotos = [...(reg.fotos || [])];
-  desenharMarcas(); desenharFotos(); atualizarCond();
+  let avarias = JSON.parse(JSON.stringify(reg.avarias || []));
+  const fipeCtl = montarFipe(form, reg);
+
+  /* --- mapa de avarias --- */
+  const atualizarNenhuma = () => {
+    const n = avarias.filter(a => a.reg !== 'geral').length;
+    $('#nAvarias').textContent = n;
+    $('#boxNenhuma').hidden = n > 0;
+    if (n > 0) $('#nenhumaAvaria').checked = false;
+  };
+  const mapa = montarAvarias({ caixa: $('#carros'), lista: $('#listaAvarias'), obterAvarias: () => avarias,
+    aoMudar: novo => { avarias = novo; window._sujo = true; atualizarNenhuma(); } });
+  atualizarNenhuma();
 
   /* --- assinaturas --- */
   const pads = $$('canvas[data-sig]').map(cv => criarAssinatura(cv, reg[cv.dataset.sig], () => (window._sujo = true)));
+  const pad = k => pads.find(p => p.chave === k);
   const onResize = () => pads.forEach(p => p.ajustar());
   window.addEventListener('resize', onResize);
   limparTela = () => window.removeEventListener('resize', onResize);
-  $$('[data-limpar]').forEach(b => b.addEventListener('click', () => pads.find(p => p.chave === b.dataset.limpar).limpar()));
+  $$('[data-limpar]').forEach(b => b.addEventListener('click', () => pad(b.dataset.limpar).limpar()));
   const modoAtual = () => form.querySelector('input[name="modoAceite"]:checked')?.value || 'whats';
-  const atualizarModo = () => {
-    $('#btnFinalizar').textContent = modoAtual() === 'loja' || reg.assinado ? 'Finalizar check-list' : 'Finalizar e enviar ao cliente';
-    requestAnimationFrame(() => pads.forEach(p => p.ajustar()));
+
+  /* --- etapas --- */
+  const passos = $$('.passo', form);
+  let atual = 0, visitado = id ? passos.length - 1 : 0;
+  $('#passos').innerHTML = passos.map((p, i) => `<button type="button" data-p="${i}"><b>${i + 1}</b><span>${p.dataset.nome}</span></button>`).join('');
+  const textoFinal = () => correcao ? 'Salvar correção' : (modoAtual() === 'loja' || reg.assinado ? 'Finalizar vistoria' : 'Finalizar e enviar');
+  function irPara(n, rolar = true) {
+    atual = n; visitado = Math.max(visitado, n);
+    passos.forEach((p, i) => { p.hidden = i !== n; });
+    $('#pNum').textContent = `Etapa ${n + 1} de ${passos.length}`;
+    $('#pNome').textContent = passos[n].dataset.nome;
+    const pct = Math.round(n / (passos.length - 1) * 100);
+    $('#pBarra').style.width = pct + '%'; $('#pPct').textContent = pct + '%';
+    $$('#passos button').forEach((b, i) => { b.classList.toggle('atual', i === n); b.classList.toggle('feito', i < n || i <= visitado && i !== n); });
+    $('#passos button.atual')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    $('#btnAnterior').disabled = n === 0;
+    $('#btnProximo').textContent = n === passos.length - 1 ? textoFinal() : 'Próximo';
+    if (passos[n].id === 's-assin') {
+      $('#nomeVist').textContent = $('[data-k="vistoriador"]').value ? '— ' + $('[data-k="vistoriador"]').value : '';
+      $('#nomeCli').textContent = $('[data-k="cliente.nome"]').value ? '— ' + $('[data-k="cliente.nome"]').value : '';
+      requestAnimationFrame(() => pads.forEach(p => p.ajustar()));
+    }
+    if (passos[n].id === 's-itens') atualizarContadores();
+    if (rolar) window.scrollTo(0, 0);
+  }
+
+  /* --- validação de cada etapa --- */
+  const marcarErro = (el, msg) => {
+    el.classList.add('erro');
+    el.scrollIntoView({ block: 'center' });
+    if (el.focus && /INPUT|SELECT|TEXTAREA/.test(el.tagName)) el.focus({ preventScroll: true });
+    toast(msg, true);
+    return false;
   };
-  atualizarModo();
-  form.addEventListener('change', e => { if (e.target.name === 'modoAceite') atualizarModo(); });
+  const valor = k => (form.querySelector(`[data-k="${k}"]`)?.value || '').trim();
+  const marcado = nome => !!form.querySelector(`input[name="${nome}"]:checked`);
+  function validar(n) {
+    const sid = passos[n].id;
+    if (sid === 's-veiculo') {
+      for (const k of ['codigo', 'data']) if (!valor(k)) return marcarErro(form.querySelector(`[data-k="${k}"]`), 'Preencha o código e a data.');
+      if (!$('#semPlaca').checked && placaNorm(valor('veiculo.placa')).length < 7) return marcarErro($('#inPlaca'), 'Informe a placa completa ou marque "Continuar sem informar a placa".');
+      if (!valor('veiculo.montadora')) return marcarErro(fipeCtl.primeiroCampo(), 'Escolha o fabricante do veículo.');
+      if (!valor('veiculo.modelo')) return marcarErro(fipeCtl.manualVisivel() ? form.querySelector('[data-k="veiculo.modelo"]') : $('#fpModelo'), 'Escolha o modelo do veículo.');
+      if (!valor('cliente.nome')) return marcarErro(form.querySelector('[data-k="cliente.nome"]'), 'Informe o nome do cliente.');
+      if (soDig(valor('cliente.tel')).length < 10) return marcarErro(form.querySelector('[data-k="cliente.tel"]'), 'Informe o telefone do cliente com DDD.');
+    }
+    if (sid === 's-avaria') {
+      const sem = avarias.filter(a => a.reg !== 'geral' && !a.t);
+      if (sem.length) return marcarErro($('#listaAvarias'), 'Há avaria sem tipo. Toque nela e escolha o tipo.');
+      if (!avarias.some(a => a.reg !== 'geral') && !$('#nenhumaAvaria').checked) return marcarErro($('#boxNenhuma'), 'Registre as avarias ou confirme que o veículo não tem avarias.');
+    }
+    if (sid === 's-itens') {
+      for (const [k, n] of ITENS) if (!marcado(`itens.${k}`)) return marcarErro(form.querySelector(`input[name="itens.${k}"]`).closest('.it'), `Avalie o item "${n}".`);
+      for (let i = 0; i < N_EXTRAS; i++) if (valor(`extras.${i}.nome`) && !marcado(`extras.${i}.estado`)) return marcarErro(form.querySelector(`input[name="extras.${i}.estado"]`).closest('.it'), 'Avalie o item que você escreveu em "Outros itens".');
+      for (const [k, n] of PNEUS) if (!marcado(`pneus.${k}`)) return marcarErro(form.querySelector(`[data-pneu="${k}"]`), `Avalie o pneu ${k} (${n}).`);
+      if (!marcado('combustivel')) return marcarErro($('#comb'), 'Marque o nível de combustível.');
+    }
+    if (sid === 's-problemas') {
+      if (!marcado('luzPainel.v')) return marcarErro(form.querySelector('input[name="luzPainel.v"]').closest('.pergunta'), 'Responda se há luz de falha acesa no painel.');
+      if (!marcado('sensorChuva.v')) return marcarErro(form.querySelector('input[name="sensorChuva.v"]').closest('.pergunta'), 'Responda sobre o teste do sensor de chuva.');
+    }
+    if (sid === 's-venda' && !valor('vistoriador')) return marcarErro(form.querySelector('[data-k="vistoriador"]'), 'Informe o nome do vistoriador.');
+    if (sid === 's-assin') {
+      if (!pad('assinaturaLoja').temDesenho()) return marcarErro(pad('assinaturaLoja').canvas, 'O vistoriador precisa assinar.');
+      if (modoAtual() === 'loja' && !pad('assinaturaCliente').temDesenho()) return marcarErro(pad('assinaturaCliente').canvas, 'O cliente precisa assinar (ou escolha "Pelo WhatsApp").');
+    }
+    return true;
+  }
+  function atualizarContadores() {
+    GRUPOS_ITENS.forEach(([g, ks]) => { const el = form.querySelector(`[data-cont="${g}"]`); if (el) el.textContent = `${ks.filter(k => marcado(`itens.${k}`)).length}/${ks.length}`; });
+    const el = form.querySelector('[data-cont="pneus"]'); if (el) el.textContent = `${PNEUS.filter(([k]) => marcado(`pneus.${k}`)).length}/${PNEUS.length}`;
+  }
+
+  // verificações contra duplicidade (só para vistoria nova)
+  async function conferirDuplicidade() {
+    if (!reg.novo) return true;
+    const cod = valor('codigo');
+    const mesmoCod = anteriores.find(o => String(o.codigo) === cod);
+    if (mesmoCod) { marcarErro(form.querySelector('[data-k="codigo"]'), `O código ${cod} já foi usado (${mesmoCod.cliente?.nome || 'outra vistoria'}). Use outro código.`); return false; }
+    const pl = placaNorm(valor('veiculo.placa'));
+    const aberta = pl && anteriores.find(o => placaNorm(o.veiculo?.placa) === pl && o.data === valor('data') && o.status !== 'finalizado');
+    if (aberta && confirm(`Já existe uma vistoria em andamento para a placa ${valor('veiculo.placa')} nesta data (Cód. ${aberta.codigo}). Abrir a existente em vez de criar outra?`)) {
+      window._sujo = false; location.hash = `#/editar/${aberta.id}`; return false;
+    }
+    return true;
+  }
 
   /* --- eventos --- */
+  form.addEventListener('submit', e => e.preventDefault());
   form.addEventListener('input', e => {
     window._sujo = true;
     const m = e.target.dataset.mask;
-    if (m) { e.target.value = MASCARAS[m](e.target.value); e.target.classList.remove('erro'); }
-    if (e.target.required) e.target.classList.remove('erro');
+    if (m) e.target.value = MASCARAS[m](e.target.value);
+    e.target.classList.remove('erro');
   });
-  form.addEventListener('change', atualizarCond);
-  // atalhos das seções (sem mudar a rota)
+  form.addEventListener('change', e => {
+    atualizarCond();
+    e.target.closest('.erro')?.classList.remove('erro');
+    if (e.target.name === 'modoAceite') { $('#btnProximo').textContent = atual === passos.length - 1 ? textoFinal() : 'Próximo'; requestAnimationFrame(() => pads.forEach(p => p.ajustar())); }
+    if (passos[atual].id === 's-itens') atualizarContadores();
+  });
   $('#passos').addEventListener('click', e => {
-    const a = e.target.closest('a'); if (!a) return;
-    e.preventDefault(); $(a.getAttribute('href')).scrollIntoView({ behavior: 'smooth' });
+    const b = e.target.closest('button[data-p]'); if (!b) return;
+    const n = +b.dataset.p;
+    if (n <= atual || n <= visitado) return irPara(n);
+    for (let i = atual; i < n; i++) if (!validar(i)) return irPara(i, false);
+    irPara(n);
+  });
+  $('#btnAnterior').addEventListener('click', () => { if (atual > 0) irPara(atual - 1); });
+  $('#btnProximo').addEventListener('click', async () => {
+    if (atual < passos.length - 1) {
+      if (!validar(atual)) return;
+      if (atual === 0 && !(await conferirDuplicidade())) return;
+      if (!correcao) await salvar('passo');
+      irPara(atual + 1);
+    } else finalizar();
+  });
+  $('#btnRascunho').addEventListener('click', () => (correcao ? toast('Na correção, use "Salvar correção" na última etapa.', true) : salvar('rascunho')));
+
+  // placa: sem placa / vistoria anterior do mesmo veículo
+  const atualizarSemPlaca = () => { const s = $('#semPlaca').checked; $('#inPlaca').disabled = s; if (s) { $('#inPlaca').value = ''; $('#sugPlaca').innerHTML = ''; } };
+  $('#semPlaca').addEventListener('change', atualizarSemPlaca); atualizarSemPlaca();
+  $('#inPlaca').addEventListener('input', () => {
+    const pl = placaNorm($('#inPlaca').value), box = $('#sugPlaca');
+    const ant = pl.length === 7 ? anteriores.find(o => placaNorm(o.veiculo?.placa) === pl) : null;
+    box.innerHTML = ant ? `<div class="sugestao"><span>Este veículo já passou por vistoria em <b>${dataBR(ant.data)}</b> (Cód. ${esc(ant.codigo)} · ${esc([ant.veiculo?.montadora, ant.veiculo?.modelo].filter(Boolean).join(' '))}${ant.cliente?.nome ? ' · ' + esc(ant.cliente.nome) : ''}).</span>
+      <button type="button" class="btn btn--primario btn--pq" id="usarAnterior">Preencher dados do veículo e do cliente</button></div>` : '';
+    if (ant) $('#usarAnterior').onclick = () => {
+      ['montadora', 'modelo', 'ano'].forEach(k => { form.querySelector(`[data-k="veiculo.${k}"]`).value = ant.veiculo?.[k] || ''; });
+      ['nome', 'doc', 'tel', 'endereco', 'bairro', 'cep'].forEach(k => { form.querySelector(`[data-k="cliente.${k}"]`).value = ant.cliente?.[k] || ''; });
+      fipeCtl.restaurar(ant.veiculo?.fipe); window._sujo = true; box.innerHTML = ''; toast('Dados preenchidos. Confira antes de seguir.');
+    };
   });
 
   // autocompletar cliente já atendido
@@ -322,11 +485,10 @@ async function telaForm(id, baseId) {
     const r = clientes.get(e.target.value);
     if (!r || $('[data-k="cliente.tel"]').value) return;
     ['doc', 'tel', 'endereco', 'bairro', 'cep'].forEach(k => { $(`[data-k="cliente.${k}"]`).value = r.cliente[k] || ''; });
-    ['montadora', 'modelo', 'ano', 'placa'].forEach(k => { $(`[data-k="veiculo.${k}"]`).value = r.veiculo?.[k] || ''; });
     toast('Dados do cliente preenchidos');
   });
 
-  // busca de CEP (ViaCEP) quando há internet
+  // busca de CEP (ViaCEP)
   $('#cep').addEventListener('blur', async e => {
     const cep = soDig(e.target.value);
     if (cep.length !== 8 || !navigator.onLine) return;
@@ -339,93 +501,87 @@ async function telaForm(id, baseId) {
   });
 
   $$('[data-agora]').forEach(b => b.addEventListener('click', () => { $(`[data-k="${b.dataset.agora}"]`).value = horaAgora(); window._sujo = true; }));
-  $('#marcarTodos').addEventListener('click', () => { ITENS.forEach(([k]) => { $(`input[name="itens.${k}"][value="ok"]`).checked = true; }); window._sujo = true; });
-
-  // avarias
-  let tipo = 'A';
-  $('#tiposAvaria').addEventListener('click', e => {
-    const b = e.target.closest('.tipo'); if (!b) return;
-    tipo = b.dataset.t; $$('.tipo').forEach(x => x.classList.toggle('ativo', x === b));
-  });
-  $('#carros').addEventListener('click', e => {
-    const svg = e.target.closest('svg[data-vista]'); if (!svg) return;
-    const mk = e.target.closest('.marca');
-    if (mk) { marcas.splice(Number(mk.dataset.i), 1); }
-    else {
-      const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
-      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-      marcas.push({ v: svg.dataset.vista, x: Math.round(p.x), y: Math.round(p.y), t: tipo });
-    }
-    window._sujo = true; desenharMarcas();
-  });
-  $('#limparMarcas').addEventListener('click', () => { if (marcas.length && confirm('Remover todas as marcas de avaria?')) { marcas = []; desenharMarcas(); } });
-
-  // fotos
-  $('#inFotos').addEventListener('change', async e => {
-    for (const f of e.target.files) { try { fotos.push(await reduzirImagem(f)); } catch { toast('Não foi possível ler uma foto', true); } }
-    e.target.value = ''; window._sujo = true; desenharFotos();
-  });
-  $('#fotos').addEventListener('click', e => {
-    const b = e.target.closest('button[data-i]'); if (!b) return;
-    fotos.splice(Number(b.dataset.i), 1); window._sujo = true; desenharFotos();
+  $('#marcarTodos').addEventListener('click', () => {
+    const faltam = ITENS.filter(([k]) => !marcado(`itens.${k}`));
+    if (!faltam.length) return toast('Todos os itens já foram avaliados.');
+    if (!confirm(`Marcar como EXISTENTE os ${faltam.length} itens ainda sem resposta?\n\n${faltam.map(([, n]) => n).join(', ')}`)) return;
+    faltam.forEach(([k]) => { $(`input[name="itens.${k}"][value="ok"]`).checked = true; });
+    window._sujo = true; atualizarContadores();
   });
 
-  // salvar
-  const salvar = async finalizar => {
+  /* --- salvar --- */
+  let salvando = false;
+  const montarFinal = () => {
     const dados = coletar(form);
-    if (finalizar) {
-      const faltando = $$('[required]', form).filter(i => !i.value.trim());
-      faltando.forEach(i => i.classList.add('erro'));
-      if (faltando.length) {
-        faltando[0].scrollIntoView({ behavior: 'smooth', block: 'center' }); faltando[0].focus({ preventScroll: true });
-        return toast('Preencha os campos obrigatórios (*)', true);
-      }
-      if (modoAtual() === 'loja' && !pads.find(p => p.chave === 'assinaturaCliente').temDesenho()) {
-        if (!confirm('O cliente ainda não assinou. Finalizar mesmo assim?')) { $('#s-assin').scrollIntoView({ behavior: 'smooth' }); return; }
-      }
-    }
-    const loja = modoAtual() === 'loja';
-    let status = reg.status || 'aberto';
-    if (finalizar) status = loja || reg.assinado ? 'finalizado' : 'enviado';
-    const final = {
-      ...reg, ...dados,
-      avaria: { ...dados.avaria, marcas }, fotos,
-      assinaturaCliente: pads[0].valor(), assinaturaLoja: pads[1].valor(),
-      status, atualizadoEm: Date.now(), criadoEm: reg.criadoEm || Date.now(),
+    let fp = {}; try { fp = JSON.parse($('#fpCodigos').value || '{}'); } catch { /* sem códigos */ }
+    dados.veiculo = { ...dados.veiculo, fipe: fp.marca ? fp : undefined };
+    if (dados.veiculo.semPlaca) dados.veiculo.placa = '';
+    return {
+      ...reg, ...dados, avarias: JSON.parse(JSON.stringify(avarias)),
+      assinaturaCliente: pad('assinaturaCliente').valor(), assinaturaLoja: pad('assinaturaLoja').valor(),
+      atualizadoEm: Date.now(), criadoEm: reg.criadoEm || Date.now(),
     };
-    if (finalizar && loja) {
-      if (!final.horaSaida) final.horaSaida = horaAgora();
-      final.termoTexto = termoAtual();
-      if (pads[0].temDesenho() && !reg.assinado) final.assinado = { nome: final.cliente?.nome || '', doc: final.cliente?.doc || '', em: Date.now(), via: 'presencial' };
-    }
+  };
+  async function gravar(final) {
     const eraNovo = final.novo; delete final.novo;
     await DB.salvar(final);
-    if (eraNovo) { // avança a numeração
+    if (eraNovo) { // avança a numeração e guarda nomes da equipe
       const cc = cfg();
       cc.proxCodigo = Math.max(cc.proxCodigo, (parseInt(final.codigo) || 0) + 1);
       if (final.numVenda) cc.proxVenda = Math.max(cc.proxVenda, (parseInt(final.numVenda) || 0) + 1);
-      // guarda nomes da equipe para autocompletar
       [['vendedores', final.vendedor], ['vendedores', final.vistoriador], ['tecnicos', final.tecnico]].forEach(([l, n]) => { if (n && !cc[l].includes(n)) cc[l].push(n); });
       salvarCfg(cc);
+      history.replaceState(null, '', `#/editar/${final.id}`);
     }
     reg = final; window._sujo = false;
-    toast(finalizar ? (status === 'enviado' ? 'Pronto! Agora envie ao cliente.' : 'Check-list finalizado!') : 'Salvo');
-    if (finalizar && status === 'enviado') window._abrirEnvio = final.id;
-    location.replace(finalizar ? `#/ver/${final.id}` : `#/editar/${final.id}`);
-  };
-  $('#btnRascunho').addEventListener('click', () => salvar(false));
-  form.addEventListener('submit', e => { e.preventDefault(); salvar(true); });
+  }
+  async function salvar(modo) {
+    if (salvando) return;
+    salvando = true;
+    try {
+      const final = montarFinal();
+      final.status = reg.status || 'aberto';
+      await gravar(final);
+      if (modo === 'rascunho') toast('Rascunho salvo');
+    } catch (e) { console.error(e); toast('Não foi possível salvar: ' + e.message, true); }
+    finally { salvando = false; }
+  }
+  async function finalizar() {
+    if (salvando) return;
+    for (let i = 0; i < passos.length; i++) if (!validar(i)) { if (i !== atual) { irPara(i, false); validar(i); } return; }
+    salvando = true;
+    try {
+      const final = montarFinal();
+      const agora = Date.now();
+      if (correcao) {
+        const antes = JSON.parse(original);
+        const mudou = Object.keys(ROTULOS_CAMPOS).filter(k => JSON.stringify(antes[k] ?? null) !== JSON.stringify(final[k] ?? null));
+        if (!mudou.length) { toast('Nenhuma alteração feita.'); window._sujo = false; location.replace('#/ver/' + reg.id); return; }
+        final.revisoes = [...(antes.revisoes || []), { n: (antes.revisoes || []).length + 1, em: agora, motivo: correcao.motivo, por: final.vistoriador || '', alteracoes: mudou.map(k => ROTULOS_CAMPOS[k]) }];
+        if (final.assinado && final.assinado.h && hashReg(final) !== final.assinado.h) final.assinado = { ...final.assinado, alterado: true };
+        final.status = 'finalizado';
+        await gravar(final);
+        toast(`Correção registrada (revisão ${final.revisoes.length}).`);
+        location.replace(`#/ver/${final.id}`);
+        return;
+      }
+      const loja = modoAtual() === 'loja';
+      final.termoTexto = termoAtual();
+      final.assinadoVistoriador = { nome: final.vistoriador, em: agora };
+      if (loja) {
+        if (!final.horaSaida) final.horaSaida = horaAgora();
+        if (!reg.assinado || reg.assinado.via === 'presencial') final.assinado = { nome: final.cliente?.nome || '', doc: final.cliente?.doc || '', em: agora, via: 'presencial', h: hashReg(final) };
+      }
+      final.status = final.assinado ? 'finalizado' : 'enviado';
+      if (final.status === 'finalizado') final.finalizadoEm = final.finalizadoEm || agora;
+      await gravar(final);
+      toast(final.status === 'enviado' ? 'Vistoria pronta! Agora envie ao cliente.' : 'Vistoria finalizada!');
+      if (final.status === 'enviado') window._abrirEnvio = final.id;
+      location.replace(`#/ver/${final.id}`);
+    } catch (e) { console.error(e); toast('Não foi possível finalizar: ' + e.message, true); }
+    finally { salvando = false; }
+  }
 
-  /* --- funções internas --- */
-  function desenharMarcas() {
-    $$('svg[data-vista]').forEach(svg => {
-      svg.querySelector('.marcas').innerHTML = marcas.map((m, i) => m.v !== svg.dataset.vista ? '' :
-        `<g class="marca" data-i="${i}"><circle cx="${m.x}" cy="${m.y}" r="9"/><text x="${m.x}" y="${m.y}">${m.t}</text></g>`).join('');
-    });
-  }
-  function desenharFotos() {
-    $('#fotos').innerHTML = fotos.map((f, i) => `<div class="foto"><img src="${f}" alt="Foto ${i + 1}"><button type="button" data-i="${i}" aria-label="Remover">×</button></div>`).join('');
-  }
   function atualizarCond() {
     $$('.cond', form).forEach(el => {
       const [k, v] = el.dataset.show.split('=');
@@ -433,13 +589,16 @@ async function telaForm(id, baseId) {
       el.classList.toggle('mostrar', !!sel && sel.value === v);
     });
   }
+  atualizarCond();
+  irPara(0);
+  void mapa;
 }
 
 function itemHtml(k, nome) {
   return `<div class="it"><span class="it__nome">${nome}</span><div class="tri">
-    <label title="Existente"><input type="radio" name="${k}" value="ok" data-k="${k}"><span>✓</span></label>
-    <label title="Inexistente"><input type="radio" name="${k}" value="x" data-k="${k}"><span>X</span></label>
-    <label title="Avariado"><input type="radio" name="${k}" value="a" data-k="${k}"><span>A</span></label></div></div>`;
+    <label title="Existente"><input type="radio" name="${k}" value="ok" data-k="${k}"><span>✓<small>Existe</small></span></label>
+    <label title="Inexistente"><input type="radio" name="${k}" value="x" data-k="${k}"><span>X<small>Não tem</small></span></label>
+    <label title="Avariado"><input type="radio" name="${k}" value="a" data-k="${k}"><span>A<small>Avariado</small></span></label></div></div>`;
 }
 
 /* lê todos os campos [data-k] do formulário em um objeto */
@@ -498,7 +657,7 @@ function criarAssinatura(cv, inicial, aoMudar) {
   };
   const pos = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   cv.addEventListener('pointerdown', e => {
-    e.preventDefault(); desenhando = true; cv.setPointerCapture(e.pointerId); const [x, y] = pos(e); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + .1, y + .1); ctx.stroke();
+    e.preventDefault(); desenhando = true; cv.classList.remove('erro'); cv.setPointerCapture(e.pointerId); const [x, y] = pos(e); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + .1, y + .1); ctx.stroke();
     const k = ref(); traco = [Math.round(x * k), Math.round(y * k)]; tracos.push(traco);
   });
   cv.addEventListener('pointermove', e => {
@@ -510,7 +669,7 @@ function criarAssinatura(cv, inicial, aoMudar) {
   cv.addEventListener('pointerup', fim); cv.addEventListener('pointercancel', fim);
   requestAnimationFrame(ajustar);
   return {
-    chave: cv.dataset.sig, ajustar,
+    chave: cv.dataset.sig, ajustar, canvas: cv,
     limpar() { ctx.clearRect(0, 0, cv.width, cv.height); sujo = false; atual = ''; tracos = []; aoMudar(); },
     temDesenho: () => sujo,
     tracos: () => tracos,
@@ -525,12 +684,17 @@ function criarAssinatura(cv, inicial, aoMudar) {
 async function telaVer(id) {
   const r = await DB.pegar(id);
   if (!r) { toast('Check-list não encontrado', true); location.hash = '#/'; return; }
-  montar('#tpl-ver', `Cód. ${r.codigo} · ${r.veiculo?.placa || ''}`);
+  montar('#tpl-ver', `Vistoria ${r.codigo} · ${r.veiculo?.placa || 'sem placa'}`);
   const html = folhaHtml(r);
   $('#folha').innerHTML = html;
   ajustarFolha();
   window.addEventListener('resize', ajustarFolha);
   limparTela = () => window.removeEventListener('resize', ajustarFolha);
+  $('#vAvarias').innerHTML = avariasHtml(r, true);
+  if ((r.revisoes || []).length) {
+    $('#vRevisoes').hidden = false;
+    $('#vRevLista').innerHTML = r.revisoes.map(v => `<li><b>Revisão ${v.n}</b> · ${dataHora(v.em)}${v.por ? ' · ' + esc(v.por) : ''}<br>Motivo: ${esc(v.motivo)}<br><small>Alterado: ${esc((v.alteracoes || []).join(', '))}</small></li>`).join('');
+  }
 
   // etapas
   $('#trilha').innerHTML = trilhaHtml(r);
@@ -538,8 +702,8 @@ async function telaVer(id) {
   $('#vEnviar').hidden = assinado;
   $('#vEnviar span').textContent = r.envio ? 'Enviar de novo ao cliente' : 'Enviar ao cliente para assinar';
   $('#vColar').hidden = assinado || !r.envio;
-  const alerta = r.assinado?.alterado ? 'O check-list foi alterado depois de enviado. O cliente assinou a versão anterior: confira com ele ou envie de novo.'
-    : r.envio && !assinado && hashReg(r) !== r.envio.h ? 'Você alterou o check-list depois de enviar. Envie de novo para o cliente assinar a versão atual.' : '';
+  const alerta = r.assinado?.alterado ? 'O laudo foi corrigido depois da assinatura do cliente. Ele assinou a versão anterior: confira com ele ou envie de novo.'
+    : r.envio && !assinado && hashReg(r) !== r.envio.h ? 'Você alterou a vistoria depois de enviar. Envie de novo para o cliente assinar a versão atual.' : '';
   $('#vAlerta').hidden = !alerta; $('#vAlerta').textContent = alerta;
   $('#vEnviar').addEventListener('click', () => abrirEnvio(r));
   $('#colarOk').addEventListener('click', () => {
@@ -550,20 +714,50 @@ async function telaVer(id) {
 
   // PDF
   const pdfAtual = async () => gerarPDF(r, { link: !assinado && r.envio ? await linkCliente(r) : null });
+  $('#vVerPdf').addEventListener('click', async () => {
+    const w = window.open('', '_blank');
+    if (w) w.document.write('<p style="font-family:sans-serif;padding:2rem">Gerando o laudo em PDF…</p>');
+    toast('Gerando PDF…');
+    try {
+      const url = URL.createObjectURL(await pdfAtual());
+      if (w) w.location.href = url; else baixar(await pdfAtual(), nomePdf(r));
+    } catch (e) { console.error(e); if (w) w.close(); toast('Não foi possível gerar o PDF', true); }
+  });
   $('#vBaixar').addEventListener('click', async () => {
     toast('Gerando PDF…');
     try { baixar(await pdfAtual(), nomePdf(r)); } catch (e) { console.error(e); toast('Não foi possível gerar o PDF', true); }
   });
   $('#vCompart').addEventListener('click', async () => {
     toast('Gerando PDF…');
-    try { compartilharPdf(await pdfAtual(), nomePdf(r), `Check-list Cód. ${r.codigo} — ${r.veiculo?.placa || ''}`); } catch (e) { console.error(e); toast('Não foi possível gerar o PDF', true); }
+    try { compartilharPdf(await pdfAtual(), nomePdf(r), `Laudo de vistoria nº ${r.codigo} — ${r.veiculo?.placa || ''}`); } catch (e) { console.error(e); toast('Não foi possível gerar o PDF', true); }
   });
   $('#vPdf').addEventListener('click', () => imprimir(html, r));
+
+  // editar / corrigir (laudo finalizado não é alterado sem registro)
+  const fin = r.status === 'finalizado';
+  $('#vEditarTxt').textContent = fin ? 'Corrigir laudo' : 'Editar';
   $('#vEditar').href = `#/editar/${r.id}`;
+  if (fin) $('#vEditar').addEventListener('click', e => {
+    e.preventDefault();
+    janela(`<div class="janela__topo"><h3>Corrigir laudo finalizado</h3><button class="fechar" data-fechar aria-label="Fechar">×</button></div>
+      <p class="dica">O laudo continua guardado como está. A correção fica registrada com data, motivo e o que foi alterado, e aparece no PDF.</p>
+      <label class="campo"><span>Motivo da correção *</span><textarea id="motivoCorr" rows="3" placeholder="Ex.: placa digitada errada"></textarea></label>
+      <p class="erro-txt" id="motivoErro"></p>
+      <button type="button" class="btn btn--primario btn--grande" id="motivoOk">Continuar para a correção</button>`);
+    $('#motivoOk').onclick = () => {
+      const m = $('#motivoCorr').value.trim();
+      if (m.length < 5) { $('#motivoErro').textContent = 'Descreva o motivo da correção.'; return; }
+      window._corrigir = { id: r.id, motivo: m };
+      $('#janela').hidden = true;
+      location.hash = `#/editar/${r.id}`;
+    };
+  });
   $('#vDuplicar').addEventListener('click', () => { location.hash = `#/novo/${r.id}`; });
   $('#vExcluir').addEventListener('click', async () => {
-    if (!confirm(`Excluir o check-list Cód. ${r.codigo} de ${r.cliente?.nome || ''}? Essa ação não pode ser desfeita.`)) return;
-    await DB.excluir(r.id); toast('Check-list excluído'); location.replace('#/');
+    if (fin) {
+      if (prompt(`Este laudo está finalizado. Para excluir de vez a vistoria nº ${r.codigo}, digite EXCLUIR:`)?.trim().toUpperCase() !== 'EXCLUIR') return toast('Exclusão cancelada');
+    } else if (!confirm(`Excluir a vistoria nº ${r.codigo} de ${r.cliente?.nome || ''}? Essa ação não pode ser desfeita.`)) return;
+    await DB.excluir(r.id); toast('Vistoria excluída'); location.replace('#/');
   });
   if (window._abrirEnvio === r.id) { window._abrirEnvio = null; abrirEnvio(r); }
 }
@@ -584,15 +778,14 @@ function folhaHtml(r) {
   const c = (rot, v) => `<div class="f-c"><b>${rot}</b><span>${v}</span></div>`;
   const op = (marcado, txt) => `<span class="op"><span class="mk">${marcado ? '✓' : ''}</span>${txt}</span>`;
   const mk = v => `<span class="mk mk--${v || ''}">${v === 'ok' ? '✓' : v === 'x' ? 'X' : v === 'a' ? 'A' : ''}</span>`;
-  const marcas = r.avaria?.marcas || [];
-  const usados = [...new Set(marcas.map(m => m.t))];
+  const usados = [...new Set(avariasReais(r).map(a => a.t).filter(Boolean))];
 
   const carros = Object.entries(VISTAS).map(([k, v]) => `<div class="carro"><svg viewBox="${v.vb}">${v.svg}
-    ${marcas.filter(m => m.v === k).map(m => `<g class="marca"><circle cx="${m.x}" cy="${m.y}" r="9"/><text x="${m.x}" y="${m.y}">${m.t}</text></g>`).join('')}</svg><small>${v.nome}</small></div>`).join('');
+    ${marcasSvg(r, k)}</svg><small>${v.nome}</small></div>`).join('');
 
   const itens = ITENS.map(([k, n]) => `<div>${mk(r.itens?.[k])}${n}</div>`).join('') +
     (r.extras || []).filter(e => e && (e.nome || e.estado)).map(e => `<div>${mk(e.estado)}${esc(e.nome || '—')}</div>`).join('');
-  const pneus = PNEUS.map(([k]) => `<div><b style="display:inline-block;width:30px">${k}</b>${['bom', 'regular', 'ruim'].map(v => op(r.pneus?.[k] === v, v[0].toUpperCase() + v.slice(1))).join('')}</div>`).join('');
+  const pneus = PNEUS.map(([k]) => `<div><b style="display:inline-block;width:30px">${k}</b>${PNEU_OPC.map(([v, t]) => op(r.pneus?.[k] === v, v === 'na' ? 'N/A' : v === 'danificado' ? 'Danif.' : t)).join('')}</div>`).join('');
   const comb = COMBUSTIVEL.map(([v]) => `<div>${op(r.combustivel === v, v)}</div>`).join('');
   const sv = SERVICOS.map(s => op((r.servicos || []).includes(s), s)).join('');
   const pg = r.pagamento || {};
@@ -607,7 +800,7 @@ function folhaHtml(r) {
       <div class="f-lin">${c('Cód.:', g('codigo'))}${c('Cliente:', g('cliente.nome'))}</div>
       <div class="f-lin">${c('CPF/CNPJ:', g('cliente.doc'))}${c('Tel.:', g('cliente.tel'))}</div>
       <div class="f-lin">${c('Endereço:', g('cliente.endereco'))}${c('Bairro:', g('cliente.bairro'))}${c('CEP:', g('cliente.cep'))}</div>
-      <div class="f-lin">${c('Montadora:', g('veiculo.montadora'))}${c('Veículo:', g('veiculo.modelo'))}${c('Ano:', g('veiculo.ano'))}${c('Placa:', g('veiculo.placa'))}</div>
+      <div class="f-lin">${c('Montadora:', g('veiculo.montadora'))}${c('Veículo:', g('veiculo.modelo'))}${c('Ano:', g('veiculo.ano'))}${c('Placa:', g('veiculo.placa') || (r.veiculo?.semPlaca ? 'Sem placa' : ''))}</div>
     </div>
 
     <div class="f-box"><div class="f-tit">AVARIA — CHECK LIST ENTRADA DE VEÍCULOS</div>
@@ -619,7 +812,7 @@ function folhaHtml(r) {
         <div class="f-sub"><h4>Estado dos Pneus</h4>${pneus}</div>
         <div class="f-sub"><h4>Combustível</h4>${comb}</div>
       </div>
-      <div class="f-assin">${assin(r.assinaturaCliente, 'Assinatura Cliente ou Condutor')}${assin(r.assinaturaLoja, 'Assinatura Loja')}</div>
+      <div class="f-assin">${assin(r.assinaturaCliente, 'Assinatura Cliente ou Condutor')}${assin(r.assinaturaLoja, 'Assinatura Loja / Vistoriador')}</div>
       <div class="f-lin">${c('Observações:', g('obs'))}</div>
       <div class="f-lin">${c('Há pertences no interior do veículo? Quais?', g('pertences'))}</div>
     </div>
@@ -641,7 +834,6 @@ function folhaHtml(r) {
     </div>
     <div class="f-box"><div class="f-tit">TERMO DE CONDIÇÃO</div><div class="f-lin f-termo">${esc(termoDe(r))}</div>
       ${r.assinado ? `<div class="f-lin f-aceite">✔ Aceito por ${esc(r.assinado.nome)}${r.assinado.doc ? ' (' + esc(r.assinado.doc) + ')' : ''} em ${dataHora(r.assinado.em)} — ${r.assinado.via === 'presencial' ? 'assinado na loja' : 'assinado pelo celular (link enviado por WhatsApp)'}</div>` : ''}</div>
-    ${(r.fotos || []).length ? `<div class="f-box f-quebra"><div class="f-tit">FOTOS DO VEÍCULO — Cód. ${g('codigo')} · ${g('veiculo.placa')}</div><div class="f-fotos">${r.fotos.map(f => `<img src="${f}" alt="">`).join('')}</div></div>` : ''}
     <p class="f-rod">Documento gerado pelo FV Check-list em ${new Date(r.atualizadoEm || Date.now()).toLocaleString('pt-BR')}</p>
   </div>`;
 }
@@ -712,12 +904,25 @@ function telaConfig() {
       ['Placa', 'veiculo.placa'], ['Serviços', r => (r.servicos || []).join(' / ')], ['Peça', 'peca'], ['Nº Venda', 'numVenda'], ['Valor', 'valor'],
       ['Pagamento', r => PAGAMENTOS[r.pagamento?.forma] || ''], ['Garantia', r => r.garantia?.tem === 'sim' ? r.garantia.prazo || 'Sim' : r.garantia?.tem === 'nao' ? 'Não' : ''],
       ['Vendedor', 'vendedor'], ['Vistoriador', 'vistoriador'], ['Técnico', 'tecnico'], ['Entrada', 'horaEntrada'], ['Saída', 'horaSaida'],
-      ['KM entrada', 'kmEntrada'], ['KM saída', 'kmSaida'], ['Observações', 'obs']];
+      ['KM entrada', 'kmEntrada'], ['KM saída', 'kmSaida'], ['Observações', 'obs'],
+      ['Avarias', r => avariasReais(r).map(a => nomeLocal(a) + (a.t ? ` (${TIPOS_AVARIA[a.t]})` : '')).join(' / ')], ['Fotos', r => totalFotos(r)],
+      ['Assinado pelo cliente', r => r.assinado ? `${r.assinado.nome} ${dataHora(r.assinado.em)}` : ''], ['Revisões', r => (r.revisoes || []).length]];
     const todos = (await DB.todos()).sort((a, b) => a.criadoEm - b.criadoEm);
     const cel = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const linhas = [cols.map(c => cel(c[0])).join(';'), ...todos.map(r => cols.map(([, p]) => cel(typeof p === 'function' ? p(r) : getP(r, p))).join(';'))];
     baixar(`checklists-fv-${hojeISO()}.csv`, '﻿' + linhas.join('\r\n'), 'text/csv;charset=utf-8');
   });
+  const pinAtual = localStorage.getItem('fv-pin');
+  $('#pinStatus').textContent = pinAtual ? 'Senha ativada: o aplicativo pede a senha ao ser aberto.' : 'Sem senha: qualquer pessoa com o aparelho consegue abrir as vistorias.';
+  $('#pinRemover').hidden = !pinAtual;
+  $('#pinSalvar').addEventListener('click', async () => {
+    const a = $('#pinNovo').value, b = $('#pinRepete').value;
+    if (!/^\d{4,8}$/.test(a)) return toast('A senha deve ter de 4 a 8 números.', true);
+    if (a !== b) return toast('As senhas não conferem.', true);
+    localStorage.setItem('fv-pin', await hashPin(a)); sessionStorage.setItem('fv-pin-ok', '1');
+    toast('Senha salva'); telaConfig();
+  });
+  $('#pinRemover').addEventListener('click', () => { if (!confirm('Remover a senha do aplicativo?')) return; localStorage.removeItem('fv-pin'); toast('Senha removida'); telaConfig(); });
   if (eventoInstalar) $('#cardInstalar').hidden = false;
   $('#btnInstalar').addEventListener('click', async () => { if (!eventoInstalar) return; eventoInstalar.prompt(); await eventoInstalar.userChoice; eventoInstalar = null; $('#cardInstalar').hidden = true; });
 }
@@ -769,14 +974,15 @@ async function descompactar(t) {
 }
 // "impressão digital" do que o cliente confere (para saber se mudou depois do envio)
 function hashReg(r) {
-  const base = JSON.stringify([r.cliente, r.veiculo, r.avaria, r.itens, r.extras, r.pneus, r.combustivel, r.obs, r.pertences, r.servicos, r.valor, termoDe(r)]);
+  const base = JSON.stringify([r.cliente, r.veiculo, r.avaria, (r.avarias || []).map(a => [a.v, a.reg, a.t, a.desc, a.x, a.y, (a.fotos || []).length]), r.itens, r.extras, r.pneus, r.combustivel, r.obs, r.pertences, r.servicos, r.valor, termoDe(r)]);
   let h = 0x811c9dc5;
   for (let i = 0; i < base.length; i++) { h ^= base.charCodeAt(i); h = Math.imul(h, 16777619); }
   return (h >>> 0).toString(36);
 }
 function paraCliente(r) {
-  const { fotos, assinaturaCliente, assinaturaLoja, envio, assinado, ...resto } = r;
-  return { ...resto, _termo: termoDe(r), _emp: { nome: EMPRESA.nome, cnpj: EMPRESA.cnpj, whatsapp: cfg().whatsapp }, _h: hashReg(r), _env: Date.now(), _nfotos: (fotos || []).length };
+  const { fotos, assinaturaCliente, assinaturaLoja, envio, assinado, revisoes, ...resto } = r;
+  resto.avarias = (r.avarias || []).map(a => ({ ...a, fotos: (a.fotos || []).map(f => ({ id: f.id, desc: f.desc })) })); // fotos vão só no PDF
+  return { ...resto, _termo: termoDe(r), _emp: { nome: EMPRESA.nome, cnpj: EMPRESA.cnpj, whatsapp: cfg().whatsapp }, _h: hashReg(r), _env: Date.now(), _nfotos: totalFotos(r) };
 }
 async function linkCliente(r) { return `${urlApp()}#c=${await compactar(paraCliente(r))}`; }
 
@@ -791,7 +997,7 @@ function msgAssinar(r, link) {
   return `Olá${nome ? ', ' + nome : ''}! Aqui é da *FV Vidros Automotivos e Acessórios* 👋\n\n` +
     `Fizemos o check-list de entrada do seu *${veiculoTxt(r)}* (placa ${r.veiculo?.placa || '—'}) — Cód. ${r.codigo}.\n\n` +
     `Por favor, confira as *avarias*, os *pertences* e o *valor*${r.valor ? ` (R$ ${r.valor})` : ''} e, se estiver de acordo, aceite o termo e assine pelo link:\n\n👉 ${link}\n\n` +
-    ((r.fotos || []).length ? `📎 O PDF com as fotos do veículo segue nesta conversa.\n\n` : '') +
+    (totalFotos(r) ? `📎 O PDF com as fotos das avarias segue nesta conversa.\n\n` : '') +
     `Qualquer dúvida, é só responder esta mensagem.`;
 }
 
@@ -818,7 +1024,7 @@ async function abrirEnvio(r) {
     await DB.salvar(r);
     const link = await linkCliente(r);
     const pdf = await gerarPDF(r, { link });
-    const msg = msgAssinar(r, link), nf = (r.fotos || []).length;
+    const msg = msgAssinar(r, link), nf = totalFotos(r);
     janela(topo + `<p class="dica">Para <b>${esc(r.cliente?.nome || 'o cliente')}</b> · ${esc(r.cliente?.tel || '')}</p>
       <div class="passo-envio"><b>1</b><div><strong>Mande a mensagem com o link</strong><small>O cliente toca no link, confere tudo, aceita o termo e assina.</small>
         <a class="btn btn--whats" href="${esc(urlWhats(r.cliente.tel, msg))}" target="_blank" rel="noopener">Abrir WhatsApp do cliente</a></div></div>
@@ -842,12 +1048,12 @@ async function telaCliente(codigo) {
   let p;
   try { p = await descompactar(codigo); }
   catch { app.innerHTML = '<section class="tela"><div class="card"><h2 class="card__titulo">Link incompleto</h2><p class="dica">Não foi possível abrir este check-list. Peça para a loja enviar o link de novo.</p></div></section>'; return; }
-  const r = { ...p, fotos: [], assinaturaCliente: '', assinaturaLoja: '' };
+  const r = normalizar({ ...p, assinaturaCliente: '', assinaturaLoja: '' });
   $('#tituloTela').textContent = `Check-list Cód. ${r.codigo}`;
   const salvo = JSON.parse(localStorage.getItem('fv-cli-' + r.id) || 'null');
   if (salvo && salvo.em > (p._env || 0)) return telaClienteOk(r, p, salvo);
 
-  const nAv = (r.avaria?.marcas || []).length + Object.values(r.itens || {}).filter(v => v === 'a').length;
+  const nAv = avariasReais(r).length + Object.values(r.itens || {}).filter(v => v === 'a').length;
   const nome = (r.cliente?.nome || '').split(' ')[0];
   app.innerHTML = `<section class="tela">
     <div class="card cli-intro">
@@ -858,6 +1064,7 @@ async function telaCliente(codigo) {
       ${r.valor ? `<div class="cli-valor"><span>Valor do serviço</span><b>R$ ${esc(r.valor)}</b></div>` : ''}
     </div>
     <div class="folha-wrap"><div id="folha">${folhaHtml(r)}</div></div>
+    <div class="card mt"><h2 class="card__titulo">Avarias registradas</h2>${avariasHtml(r, false)}</div>
     ${p._nfotos ? `<p class="dica" style="text-align:center;margin-top:.7rem">📎 ${p._nfotos} foto${p._nfotos > 1 ? 's' : ''} do veículo ${p._nfotos > 1 ? 'estão' : 'está'} no PDF que a loja enviou no WhatsApp.</p>` : ''}
     <div class="card mt" id="aceite">
       <h2 class="card__titulo">Termo de condição</h2>
@@ -941,7 +1148,7 @@ async function receberRetorno(codigo) {
   let r = await DB.pegar(d.p.id);
   const novo = !r;
   if (novo) {
-    r = { ...d.p, fotos: [], criadoEm: d.p.criadoEm || Date.now(), importado: true };
+    r = normalizar({ ...d.p, criadoEm: d.p.criadoEm || Date.now(), importado: true });
     ['_emp', '_h', '_env', '_nfotos'].forEach(k => delete r[k]);
     r.termoTexto = d.p._termo; delete r._termo;
   }
@@ -950,6 +1157,7 @@ async function receberRetorno(codigo) {
   r.assinado = { nome: d.a.nome, doc: d.a.doc || '', em: d.a.em, via: 'whatsapp', h: d.p._h, alterado: !novo && hashReg(r) !== d.p._h };
   if (!r.termoTexto) r.termoTexto = d.p._termo;
   r.status = 'finalizado';
+  r.finalizadoEm = r.finalizadoEm || Date.now();
   r.atualizadoEm = Date.now();
   await DB.salvar(r);
   $('#janela').hidden = true;
@@ -958,7 +1166,7 @@ async function receberRetorno(codigo) {
 }
 
 /* ---------- PDF no mesmo layout do formulário de papel ---------- */
-const nomePdf = r => `Checklist-${r.codigo}-${(r.veiculo?.placa || 'veiculo').replace(/\W/g, '')}${r.assinado ? '-assinado' : ''}.pdf`;
+const nomePdf = r => `Laudo-vistoria-${r.codigo}-${(r.veiculo?.placa || 'veiculo').replace(/\W/g, '')}${r.assinado ? '-assinado' : ''}.pdf`;
 function baixar(blob, nome) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = nome;
@@ -976,14 +1184,13 @@ async function compartilharPdf(blob, nome, texto) {
 }
 // os 5 desenhos do carro com as marcas, numa imagem só
 function carrosSvg(r) {
-  const marcas = r.avaria?.marcas || [];
   const css = `.corpo{fill:#fff;stroke:#36505c;stroke-width:2}.vidro{fill:#d9eef2;stroke:#36505c;stroke-width:1.5}.det{fill:none;stroke:#36505c;stroke-width:1.5}
     .roda{fill:#36505c}.luz{fill:#fff6d6;stroke:#36505c;stroke-width:1.5}.marca circle{fill:#c0392b;stroke:#fff;stroke-width:2}
     .marca text{fill:#fff;font:700 12px Arial,sans-serif;text-anchor:middle;dominant-baseline:central}.rot{font:600 13px Arial,sans-serif;fill:#555;text-anchor:middle}`;
   let x = 0, partes = '';
   Object.entries(VISTAS).forEach(([k, v]) => {
     const w = v.largo ? 360 : 220;
-    partes += `<svg x="${x}" y="0" width="${w}" height="150" viewBox="${v.vb}">${v.svg}${marcas.filter(m => m.v === k).map(m => `<g class="marca"><circle cx="${m.x}" cy="${m.y}" r="9"/><text x="${m.x}" y="${m.y}">${m.t}</text></g>`).join('')}</svg>
+    partes += `<svg x="${x}" y="0" width="${w}" height="150" viewBox="${v.vb}">${v.svg}${marcasSvg(r, k)}</svg>
       <text class="rot" x="${x + w / 2}" y="168">${v.nome}</text>`;
     x += w + 20;
   });
@@ -1048,11 +1255,11 @@ async function gerarPDF(r, o = {}) {
   linhaCampos(y + 19, [['Cód.:', g('codigo'), .22], ['Cliente:', g('cliente.nome'), .78]]);
   linhaCampos(y + 34, [['CPF/CNPJ:', g('cliente.doc'), .5], ['Tel.:', g('cliente.tel'), .5]]);
   linhaCampos(y + 49, [['Endereço:', g('cliente.endereco'), .5], ['Bairro:', g('cliente.bairro'), .25], ['Cep:', g('cliente.cep'), .25]]);
-  linhaCampos(y + 64, [['Montadora:', g('veiculo.montadora'), .28], ['Veículo:', g('veiculo.modelo'), .32], ['Ano:', g('veiculo.ano'), .16], ['Placa:', g('veiculo.placa'), .24]]);
+  linhaCampos(y + 64, [['Montadora:', g('veiculo.montadora'), .28], ['Veículo:', g('veiculo.modelo'), .32], ['Ano:', g('veiculo.ano'), .16], ['Placa:', g('veiculo.placa') || (r.veiculo?.semPlaca ? 'Sem placa' : ''), .24]]);
   y += 84;
 
   // avaria
-  const marcas = r.avaria?.marcas || [], usados = [...new Set(marcas.map(m => m.t))];
+  const usados = [...new Set(avariasReais(r).map(a => a.t).filter(Boolean))];
   const ch = carros ? (CW - 16) * carros.h / carros.w : 0;
   const extras = (r.extras || []).filter(e => e && (e.nome || e.estado));
   const linhasItens = Math.ceil((ITENS.length + extras.length) / 2);
@@ -1083,14 +1290,14 @@ async function gerarPDF(r, o = {}) {
   PNEUS.forEach(([k], i) => {
     const iy = yy + 16 + i * 11.5; let px = x2 + 5;
     d.texto(k, px, iy + 0.4, { size: 8, bold: true }); px += 22;
-    ['bom', 'regular', 'ruim'].forEach(v => { px = opcao(px, iy, r.pneus?.[k] === v, v[0].toUpperCase() + v.slice(1)) - 3; });
+    PNEU_OPC.forEach(([v, t]) => { px = opcao(px, iy, r.pneus?.[k] === v, v === 'na' ? 'N/A' : v === 'danificado' ? 'Danif.' : t) - 4; });
   });
   COMBUSTIVEL.forEach(([v], i) => opcao(x3 + 5, yy + 16 + i * 11.5, r.combustivel === v, v));
   yy += subH + 8;
   // assinaturas
   const aw = (CW - 16 - 100) / 2;
   const sigs = await Promise.all([r.assinaturaCliente, r.assinaturaLoja].map(s => (s ? PDF.jpeg(s, { max: 600, q: 0.9 }) : null)));
-  [['Assinatura Cliente ou Condutor', sigs[0]], ['Assinatura Loja', sigs[1]]].forEach(([t, img], k) => {
+  [['Assinatura Cliente ou Condutor', sigs[0]], ['Assinatura Loja / Vistoriador', sigs[1]]].forEach(([t, img], k) => {
     const ax = M + 28 + k * (aw + 60);
     if (img) { const ih = Math.min(44, aw * img.h / img.w), iw = ih * img.w / img.h; d.imagem(img, ax + (aw - iw) / 2, yy + 46 - ih, iw, ih); }
     d.linha(ax, yy + 48, ax + aw, yy + 48, '#000000', 0.8);
@@ -1165,29 +1372,154 @@ async function gerarPDF(r, o = {}) {
   aceite.forEach(l => { d.texto(l, M + 10, yy, { size: 8, bold: true, cor: C.ok }); yy += 10.5; });
   y += tH + 4;
 
-  // fotos
-  const fotos = r.fotos || [];
-  if (fotos.length && !o.semFotos) {
-    d.novaPagina(); y = M;
-    const gap = 8, fw = (CW - 16 - 2 * gap) / 3, fh = fw * 0.75;
-    caixa(`FOTOS DO VEÍCULO — Cód. ${g('codigo')} · ${g('veiculo.placa')}`, 17);
-    y += 22;
-    for (let i = 0; i < fotos.length; i += 3) {
-      const imgs = await Promise.all(fotos.slice(i, i + 3).map(f => PDF.jpeg(f, { max: 800, prop: 4 / 3, q: 0.75 })));
-      quebra(fh + 8);
-      imgs.forEach((img, k) => { const fx = M + 8 + k * (fw + gap); if (img) d.imagem(img, fx, y, fw, fh); d.ret(fx, y, fw, fh, { stroke: '#dce5e9', lw: 0.8 }); });
-      y += fh + gap;
+  // ===== páginas do laudo de vistoria (continua na mesma página se couber) =====
+  y += 12; quebra(300);
+  const secao = t => { quebra(40); y += 6; d.ret(M, y, 4, 15, { fill: C.teal }); d.texto(t, M + 11, y + 2, { size: 11.5, bold: true, cor: C.esc }); y += 22; };
+  const par = (t, o2 = {}) => {
+    const size = o2.size || 9, lh = size * 1.4, x = o2.x || M + 4, w = o2.w || CW - 8;
+    d.quebrar(t, w, size, o2.bold).forEach(l => { quebra(lh); d.texto(l, x, y, { size, bold: o2.bold, cor: o2.cor || '#10202a' }); y += lh; });
+  };
+  // faixa de título
+  d.ret(M, y, CW, 46, { fill: C.esc, r: 6 });
+  if (logo) d.imagem(logo, M + 7, y + 5, 36, 36);
+  d.texto('LAUDO DE VISTORIA VEICULAR', M + 52, y + 9, { size: 13, bold: true, cor: '#ffffff' });
+  d.texto(`${EMPRESA.nome} · CNPJ ${EMPRESA.cnpj}`, M + 52, y + 27, { size: 7.5, cor: '#9eeef0', maxW: CW - 160 });
+  d.texto('Nº ' + g('codigo'), W - M - 10, y + 8, { size: 15, bold: true, cor: '#00e5ee', align: 'right' });
+  d.texto(STATUS_TXT[r.status || 'aberto'] + (r.revisoes?.length ? ` · revisão ${r.revisoes.length}` : ''), W - M - 10, y + 29, { size: 8, bold: true, cor: '#ffffff', align: 'right' });
+  y += 56;
+
+  // identificação
+  const veicTxt = [r.veiculo?.montadora, r.veiculo?.modelo, r.veiculo?.ano].filter(Boolean).join(' · ');
+  const ident = [['Nº da vistoria', g('codigo')], ['Data', `${dataBR(r.data)}${r.horaEntrada ? ' · entrada ' + r.horaEntrada : ''}`], ['Vistoriador(a)', g('vistoriador')],
+    ['Cliente', g('cliente.nome')], ['CPF / CNPJ', g('cliente.doc')], ['Telefone', g('cliente.tel')],
+    ['Veículo', veicTxt], ['Placa', g('veiculo.placa') || (r.veiculo?.semPlaca ? 'Sem placa' : '')], ['KM entrada / saída', [g('kmEntrada'), g('kmSaida')].filter(Boolean).join(' / ')]];
+  const colw = CW / 3, idH = Math.ceil(ident.length / 3) * 27 + 8;
+  d.ret(M, y, CW, idH, { fill: '#f1f6f8', stroke: '#dce5e9', r: 6 });
+  ident.forEach(([k, v], i) => {
+    const cx = M + 10 + (i % 3) * colw, cy = y + 7 + Math.floor(i / 3) * 27;
+    d.texto(k.toUpperCase(), cx, cy, { size: 6.5, bold: true, cor: C.mut });
+    d.texto(v || '—', cx, cy + 9, { size: 9, bold: true, maxW: colw - 14 });
+  });
+  y += idH + 4;
+
+  // checklist de conservação
+  secao('Checklist de conservação e componentes');
+  const txtItem = { ok: ['Existente', C.ok], x: ['Inexistente', C.x], a: ['Avariado', C.a] };
+  const txtPneu = { bom: ['Bom', C.ok], regular: ['Regular', C.a], danificado: ['Danificado', C.x], na: ['Não se aplica', C.mut] };
+  const sem = ['—', C.mut];
+  const linhasCons = [];
+  GRUPOS_ITENS.forEach(([gr, ks]) => { linhasCons.push([gr]); ks.forEach(k => linhasCons.push([ITENS.find(i => i[0] === k)[1], ...(txtItem[r.itens?.[k]] || sem)])); });
+  const ext = (r.extras || []).filter(e => e && e.nome);
+  if (ext.length) { linhasCons.push(['Outros itens']); ext.forEach(e => linhasCons.push([e.nome, ...(txtItem[e.estado] || sem)])); }
+  linhasCons.push(['Estado dos pneus']);
+  PNEUS.forEach(([k, n]) => linhasCons.push([`${k} — ${n}`, ...(txtPneu[r.pneus?.[k]] || sem)]));
+  linhasCons.push(['Painel e combustível']);
+  linhasCons.push(['Combustível', r.combustivel ? `${r.combustivel} (${COMBUSTIVEL.find(x => x[0] === r.combustivel)?.[1] || ''})` : '—', C.azul]);
+  linhasCons.push(['Luz de falha acesa no painel', r.luzPainel?.v === 'sim' ? 'Sim' + (r.luzPainel.qual ? ' — ' + r.luzPainel.qual : '') : r.luzPainel?.v === 'nao' ? 'Não' : '—', r.luzPainel?.v === 'sim' ? C.x : C.ok]);
+  linhasCons.push(['Teste do sensor de chuva', r.sensorChuva?.v === 'sim' ? 'Feito' + (r.sensorChuva.obs ? ' — ' + r.sensorChuva.obs : '') : r.sensorChuva?.v === 'nao' ? 'Não feito' : '—', C.azul]);
+  linhasCons.forEach(l => {
+    if (l.length === 1) { quebra(30); y += 3; d.ret(M, y, CW, 14, { fill: '#e8f4f4', r: 3 }); d.texto(l[0], M + 6, y + 3, { size: 8.5, bold: true, cor: C.esc }); y += 17; return; }
+    quebra(13);
+    d.texto(l[0], M + 10, y, { size: 8.5, maxW: 250 });
+    d.texto(l[1], M + 270, y, { size: 8.5, bold: true, cor: l[2], maxW: CW - 280 });
+    d.linha(M + 6, y + 10.5, W - M - 6, y + 10.5, '#e8eef1', 0.5);
+    y += 13;
+  });
+
+  // registro de avarias com fotos
+  secao(`Registro de avarias (${avariasReais(r).length})`);
+  if (r.avaria?.sujo || r.avaria?.guincho) par('Condições na entrada: ' + [r.avaria.sujo && 'veículo sujo/molhado, prejudicando a avaliação', r.avaria.guincho && 'veículo entregue por guincho'].filter(Boolean).join('; ') + '.', { size: 8.5, cor: C.a, bold: true });
+  const avs = r.avarias || [];
+  if (!avs.length) par(r.avaria?.nenhuma ? 'Nenhuma avaria encontrada — confirmado pelo vistoriador.' : 'Nenhuma avaria registrada.', { bold: true, cor: C.ok });
+  for (let k = 0; k < avs.length; k++) {
+    const a = avs[k];
+    const descL = a.desc ? d.quebrar(a.desc, CW - 20, 8.5) : [];
+    const fts = (a.fotos || []).filter(f => f.src), semSrc = (a.fotos || []).length - fts.length;
+    const gap = 10, fw = (CW - gap) / 2, fh = fw * 0.68;
+    quebra(34 + descL.length * 11.5 + (fts.length ? fh + 20 : 0));
+    d.ret(M, y, CW, 26, { fill: '#fdf0ee', r: 4 }); d.ret(M, y, 3, 26, { fill: C.x });
+    if (a.t) { d.ret(M + 9, y + 6, 14, 14, { fill: C.x, r: 7 }); d.texto(a.t, M + 16, y + 9, { size: 8, bold: true, cor: '#ffffff', align: 'center' }); }
+    d.texto(`${k + 1}. ${nomeLocal(a)}`, M + 30, y + 4, { size: 9.5, bold: true, maxW: CW - 40 });
+    d.texto([vistaNome(a), TIPOS_AVARIA[a.t], `${(a.fotos || []).length} foto(s)`].filter(Boolean).join(' · '), M + 30, y + 15.5, { size: 7.5, cor: C.mut, maxW: CW - 40 });
+    y += 31;
+    descL.forEach(l => { quebra(11.5); d.texto(l, M + 10, y, { size: 8.5 }); y += 11.5; });
+    if (descL.length) y += 3;
+    for (let i = 0; i < fts.length; i += 2) {
+      const grupo = fts.slice(i, i + 2);
+      const imgs = await Promise.all(grupo.map(f => PDF.jpeg(f.src, { max: 1000, q: 0.8 })));
+      const capL = grupo.map(f => (f.desc ? d.quebrar(f.desc, fw - 4, 7.5).slice(0, 3) : []));
+      const capH = Math.max(0, ...capL.map(x => x.length)) * 9.5;
+      quebra(fh + capH + 10);
+      grupo.forEach((f, j) => {
+        const fx = M + j * (fw + gap), img = imgs[j];
+        d.ret(fx, y, fw, fh, { fill: '#f6f8f9', stroke: '#dce5e9', lw: 0.6, r: 3 });
+        if (img) { const k2 = Math.min((fw - 6) / img.w, (fh - 6) / img.h), iw = img.w * k2, ih = img.h * k2; d.imagem(img, fx + (fw - iw) / 2, y + (fh - ih) / 2, iw, ih); }
+        capL[j].forEach((l, li) => d.texto(l, fx + 2, y + fh + 3 + li * 9.5, { size: 7.5, cor: C.mut }));
+      });
+      y += fh + capH + 10;
     }
+    if (semSrc) par(`${semSrc} foto(s) desta avaria ficaram no aparelho onde a vistoria foi feita.`, { size: 7.5, cor: C.mut });
+    y += 6;
   }
+
+  // observações gerais
+  secao('Observações gerais');
+  const obsTxt = [['Observações', r.obs], ['Pertences no interior do veículo', r.pertences], ['Serviço realizado', (r.servicos || []).join(', ')], ['Obs. do serviço', r.servicosObs]].filter(x => x[1]);
+  if (!obsTxt.length) par('Sem observações.', { cor: C.mut });
+  obsTxt.forEach(([k, v]) => { par(k + ':', { bold: true, size: 8.5 }); par(v); y += 3; });
+
+  // histórico de correções
+  if ((r.revisoes || []).length) {
+    secao('Histórico de correções');
+    r.revisoes.forEach(v => par(`Revisão ${v.n} — ${dataHora(v.em)}${v.por ? ' — ' + v.por : ''}. Motivo: ${v.motivo}. Alterado: ${(v.alteracoes || []).join(', ')}.`, { size: 8 }));
+  }
+
+  // assinaturas
+  secao('Assinaturas');
+  quebra(112);
+  const bw = (CW - 16) / 2;
+  const blocos = [
+    ['Vistoriador(a)', sigs[1], r.vistoriador, r.assinadoVistoriador?.em, ''],
+    ['Cliente', sigs[0], r.assinado?.nome || r.cliente?.nome, r.assinado?.em, r.assinado ? (r.assinado.via === 'presencial' ? 'assinado na loja' : 'assinado pelo celular (WhatsApp)') + (r.assinado.doc ? ' · ' + r.assinado.doc : '') : 'aguardando assinatura'],
+  ];
+  blocos.forEach(([t, img, nome, em, extra], k) => {
+    const bx = M + k * (bw + 16);
+    d.ret(bx, y, bw, 102, { stroke: '#dce5e9', r: 6 });
+    d.texto('ASSINATURA — ' + t.toUpperCase(), bx + 10, y + 7, { size: 7, bold: true, cor: C.mut });
+    if (img) { const ih = Math.min(44, (bw - 20) * img.h / img.w), iw = ih * img.w / img.h; d.imagem(img, bx + (bw - iw) / 2, y + 18 + (44 - ih) / 2, iw, ih); }
+    d.linha(bx + 10, y + 65, bx + bw - 10, y + 65, '#33454f', 0.7);
+    d.texto(nome || '—', bx + 10, y + 70, { size: 9, bold: true, maxW: bw - 20 });
+    d.texto([em ? dataHora(em) : '', extra].filter(Boolean).join(' · '), bx + 10, y + 84, { size: 7, cor: C.mut, maxW: bw - 20 });
+  });
+  y += 110;
 
   // rodapé
   const total = d.pages.length;
   d.pages.forEach((pg2, i) => {
     d.pg = pg2;
-    d.texto(`FV Vidros Automotivos e Acessórios · Check-list Cód. ${g('codigo')} · ${g('veiculo.placa')}`, M, H - M - 8, { size: 7, cor: C.mut });
+    d.texto(`FV Vidros Automotivos e Acessórios · Vistoria nº ${g('codigo')} · ${g('veiculo.placa') || 'sem placa'}`, M, H - M - 8, { size: 7, cor: C.mut });
     d.texto(`Página ${i + 1} de ${total}`, W - M, H - M - 8, { size: 7, cor: C.mut, align: 'right' });
   });
   return d.gerar();
+}
+
+/* ---------- senha do aplicativo ---------- */
+async function hashPin(pin) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fv-vistoria:' + pin));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function telaBloqueio() {
+  document.body.classList.add('modo-cliente'); // esconde os botões do topo
+  montar('#tpl-bloqueio', 'FV Vistoria');
+  $('#btnVoltar').hidden = true;
+  $('#formPin').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (await hashPin($('#pinEntrada').value) === localStorage.getItem('fv-pin')) {
+      sessionStorage.setItem('fv-pin-ok', '1');
+      document.body.classList.remove('modo-cliente');
+      rota();
+    } else { $('#pinErro').textContent = 'Senha incorreta.'; $('#pinEntrada').value = ''; $('#pinEntrada').focus(); }
+  });
 }
 
 /* ---------------- Início ---------------- */
