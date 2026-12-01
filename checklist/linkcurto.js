@@ -32,7 +32,9 @@ function lerConfigFirebase(txt) {
   const projectId = pega('projectId').trim(), apiKey = pega('apiKey').trim();
   return projectId && apiKey && /^[a-z0-9-]+$/.test(projectId) && /^[A-Za-z0-9_-]+$/.test(apiKey) ? { projectId, apiKey } : null;
 }
-const fbConfig = () => { const f = cfg().firebase; return f?.projectId && f?.apiKey ? f : null; };
+// Firebase da empresa: o que foi colado neste aparelho (se houver) ou o embutido em config-empresa.js
+const fbEmpresa = () => { const f = window.FV_FIREBASE; return f?.projectId && f?.apiKey ? { projectId: f.projectId, apiKey: f.apiKey } : null; };
+const fbConfig = () => { const f = cfg().firebase; return f?.projectId && f?.apiKey ? f : fbEmpresa(); };
 const idCurto = (n = 12) => {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   return [...crypto.getRandomValues(new Uint8Array(n))].map(b => abc[b % abc.length]).join('');

@@ -44,6 +44,15 @@ O app só deixa avançar quando a etapa está completa. O botão de disquete sal
 - **Senha do aplicativo**: senha de 4 a 8 números pedida ao abrir o app (o link do cliente não pede senha).
 - Numeração (próximo código e nº da venda), equipe, contas PIX, backup (.json) e planilha (.csv).
 
+## Firebase da empresa (link curto) — configurar uma vez para todos
+Abra o arquivo `config-empresa.js`, troque `window.FV_FIREBASE = null;` pelo `firebaseConfig` do projeto Firebase
+da empresa e publique. Todos os celulares passam a usar o link curto sem configurar nada.
+(Antes, crie o Firestore e publique as regras — o passo a passo está em Configurações → Link curto.)
+
+## Armazenamento protegido
+O app pede ao celular para não apagar as vistorias quando faltar espaço. O Android concede isso
+quando o app está instalado (tela inicial ou APK). A situação aparece em Configurações → Backup.
+
 ## Privacidade
 Os dados do check-list vão **dentro do próprio link** (depois do `#`, compactados), sem passar por servidor.
 As fotos vão só no PDF. Quem tiver o link consegue ver o check-list, então envie só para o cliente.

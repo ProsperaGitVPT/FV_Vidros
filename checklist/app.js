@@ -118,7 +118,7 @@ const DB = {
   },
   todos() { return this.tx('readonly', s => s.getAll()).then(l => (l || []).map(normalizar)); },
   pegar(id) { return this.tx('readonly', s => s.get(id)).then(normalizar); },
-  salvar(o) { return this.tx('readwrite', s => s.put(o)); },
+  salvar(o) { protegerArmazenamento(); return this.tx('readwrite', s => s.put(o)); },
   excluir(id) { return this.tx('readwrite', s => s.delete(id)); },
 };
 
@@ -917,8 +917,10 @@ function telaConfig() {
   // link curto (Firebase da loja)
   const fbAtual = fbConfig();
   const fbStatus = (txt, ok) => { $('#fbStatus').textContent = txt; $('#fbStatus').className = ok ? 'aceite-ok' : 'dica'; };
-  fbStatus(fbAtual ? `Conectado ao projeto Firebase “${fbAtual.projectId}”. Os links enviados ficam curtos.` : 'Sem Firebase: o link enviado no WhatsApp fica longo (aparece “Ler mais”).', !!fbAtual);
-  $('#fbRemover').hidden = !fbAtual;
+  const doAparelho = !!cfg().firebase?.projectId;
+  fbStatus(fbAtual ? `Conectado ao projeto Firebase “${fbAtual.projectId}”${doAparelho ? ' (configurado neste aparelho)' : ' (configuração da empresa, já vem no app)'}. Os links enviados ficam curtos.` : 'Sem Firebase: o link enviado no WhatsApp fica longo (aparece “Ler mais”).', !!fbAtual);
+  $('#fbRemover').hidden = !doAparelho;
+  if (fbEmpresa() && !doAparelho) $('.fb-passos').hidden = true;
   $('#fbRegras').textContent = REGRAS_FIREBASE;
   $('#fbCopiarRegras').addEventListener('click', async () => { try { await navigator.clipboard.writeText(REGRAS_FIREBASE); toast('Regras copiadas'); } catch { prompt('Copie as regras:', REGRAS_FIREBASE); } });
   $('#fbSalvar').addEventListener('click', async () => {
@@ -949,6 +951,7 @@ function telaConfig() {
     toast('Senha salva'); telaConfig();
   });
   $('#pinRemover').addEventListener('click', () => { if (!confirm('Remover a senha do aplicativo?')) return; localStorage.removeItem('fv-pin'); toast('Senha removida'); telaConfig(); });
+  protegerArmazenamento().then(statusArmazenamento);
   if (eventoInstalar) $('#cardInstalar').hidden = false;
   $('#btnInstalar').addEventListener('click', async () => { if (!eventoInstalar) return; eventoInstalar.prompt(); await eventoInstalar.userChoice; eventoInstalar = null; $('#cardInstalar').hidden = true; });
 }
@@ -1584,6 +1587,22 @@ function telaBloqueio() {
 /* ---------------- Início ---------------- */
 window.addEventListener('beforeunload', e => { if (window._sujo) { e.preventDefault(); e.returnValue = ''; } });
 window.addEventListener('hashchange', rota);
+/* pede ao navegador para não apagar os dados do app quando faltar espaço */
+async function protegerArmazenamento() {
+  try { if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist(); } catch { /* navegador sem suporte */ }
+}
+async function statusArmazenamento() {
+  const el = $('#armStatus'); if (!el) return;
+  try {
+    const prot = navigator.storage?.persisted ? await navigator.storage.persisted() : false;
+    const est = navigator.storage?.estimate ? await navigator.storage.estimate() : null;
+    const mb = n => (n / 1048576).toFixed(n > 1048576 * 100 ? 0 : 1).replace('.', ',') + ' MB';
+    el.innerHTML = (prot ? '✓ Armazenamento protegido: o celular não apaga as vistorias para liberar espaço.' : '⚠ Armazenamento ainda não protegido. Instale o app na tela inicial (ou pelo APK) para o celular proteger os dados.') +
+      (est?.usage ? `<br>Usando ${mb(est.usage)}${est.quota ? ` de ${mb(est.quota)} disponíveis` : ''}.` : '');
+    el.className = prot ? 'aceite-ok' : 'alerta';
+  } catch { el.textContent = ''; }
+}
+protegerArmazenamento();
 DB.abrir().then(rota).catch(e => { app.innerHTML = `<p class="vazio">Não foi possível abrir o banco de dados do aparelho.<br>${esc(e.message)}</p>`; });
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
